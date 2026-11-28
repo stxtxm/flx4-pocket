@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.2
+
+Kick-precise beat sync: the first kick drops exactly on the master's beat, as on rekordbox.
+
+### Fixed
+
+- **First-kick skip removed:** `beatShift` no longer adds a whole beat when the shift would go
+  before the track start; it clamps to position zero instead, so the first kick is never skipped.
+- **Cross-track grid corruption removed:** `phaseLockToKick` has been removed. It cross-correlated
+  waveforms of *different* tracks and produced random grid offsets; `alignGridToKick` (which works
+  within each track's own waveform) is kept.
+- **Smooth phase tracking:** the render loop now uses proportional pitch bend (±2 %, gain 1.5×)
+  instead of hard cursor jumps every block. Small crossfade jumps only fire for shifts ≥ 64 frames.
+  The `quantize → 0.0` deadband that forced a hard seek every block is removed.
+- **Quantized first-kick launch:** pressing PLAY or CUE on a synced deck near the master's kick
+  (phase ≥ 0.92 or ≤ 0.08) lets the deck start from its transient instead of jumping half a beat.
+- **SYNC on a playing deck aligns immediately:** `engageSync` now calls `alignToMasterPhase` when
+  the deck is already playing, not only when the master is stopped.
+
 ## 0.8.1
 
 Three gaps reported on real sets: a parked master, the click at the press, and a loop losing phase.

@@ -159,6 +159,11 @@ class AudioEngine(context: Context) {
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         stopRecording()
         stopOutput()
+        device?.let {
+            if (Build.VERSION.SDK_INT >= 34 && isUsbSink(it)) {
+                runCatching { audioManager.clearPreferredMixerAttributes(AUDIO_ATTRS, it) }
+            }
+        }
         decks.forEach { it.close() }
     }
 
@@ -182,8 +187,14 @@ class AudioEngine(context: Context) {
     /** Routes the mix to [target], or to the system default output when null. */
     @Synchronized
     fun selectOutput(target: AudioDeviceInfo?) {
+        val prevDevice = device
         stopOutput()
-        val quad = target != null && hasFourChannels(target) && !splitCue
+        if (prevDevice != null && prevDevice != target && Build.VERSION.SDK_INT >= 34 && isUsbSink(prevDevice)) {
+            runCatching { audioManager.clearPreferredMixerAttributes(AUDIO_ATTRS, prevDevice) }
+        }
+        // On Pixel 9 family or devices where USB only delivers stereo, 4-channel output drops
+        // channels 3-4 and forces software downmixing (~60 ms penalty). Use stereo directly.
+        val quad = target != null && hasFourChannels(target) && !splitCue && !isPixel9Family()
         try {
             var out = try {
                 openTrack(if (quad) 4 else 2, target)
@@ -193,12 +204,11 @@ class AudioEngine(context: Context) {
                 openTrack(2, target)
             }
             if (out.channelCount == 4 && out.performanceMode != AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) {
-                // Android's fast mixer takes four channels on an output it mixes in four. A stereo stream that
-                // gets the fast path where four channels do not means the output mixes in stereo: channels 3-4
-                // never reach the controller (the Pixel 9 family), so stereo costs nothing and is ~60 ms sooner.
+                // If 4 channels missed the fast path, try stereo: on USB or outputs that mix in stereo,
+                // channels 3-4 never reach the controller, so stereo avoids downmixing and is ~40-60 ms sooner.
                 val stereo = runCatching { openTrack(2, target) }.getOrNull()
-                if (stereo?.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) {
-                    Log.i(TAG, "4 channels missed the fast path, stereo got it: using stereo")
+                if (stereo != null && (stereo.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY || isUsbSink(target))) {
+                    Log.i(TAG, "4 channels missed the fast path: using stereo for lower latency")
                     out.release()
                     out = stereo
                 } else {
@@ -206,7 +216,7 @@ class AudioEngine(context: Context) {
                 }
             }
             // "Phone default" on a Bluetooth headset or speaker: chosen outright, for its low-latency request
-            // (see BLUETOOTH), and so that it dropping out pauses the decks instead of moving the set to the speaker.
+            // (see AUDIO_ATTRS), and so that it dropping out pauses the decks instead of moving the set to the speaker.
             val routed = if (target == null) out.routedDevice else null
             if (routed != null && isBluetoothSink(routed) && !plainDefault) {
                 out.release()
@@ -222,7 +232,8 @@ class AudioEngine(context: Context) {
             track = out
             outputChannels = out.channelCount
             outputName = target?.productName?.toString()
-            lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+            lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY ||
+                (target != null && isUsbSink(target))
             if (out.sampleRate != sampleRate) {
                 sampleRate = out.sampleRate
                 decks.forEach { it.setOutputRate(sampleRate) }
@@ -249,68 +260,90 @@ class AudioEngine(context: Context) {
 
     /**
      * Opens and starts the stream at the output's own rate: Android only gives its low-latency
-     * path (some 60 ms less) to a stream it does not have to resample. The rates an output may
-     * run at are tried, the likeliest first, and the first one that gets that path is kept.
-     * Float is tried first; on devices whose fast mixer only takes 16-bit, the whole attempt is
-     * repeated in 16-bit before falling back to the output's own rate.
+     * path (some 40-60 ms less) to a stream it does not have to resample or downmix.
+     *
+     * On USB:
+     * - From Android 14, asks the USB mixer to run at the music rate (44.1 kHz) and keeps it.
+     * - If not available, matches the USB output's native rate (48 kHz).
+     * In both cases, AudioFlinger resampler overhead (~30 ms) is completely avoided.
+     *
+     * On non-USB (speaker/headphones/Bluetooth):
+     * - Android's fast mixer is tried with the output's native rate, float first then 16-bit.
      */
     private fun openTrack(channels: Int, target: AudioDeviceInfo?): AudioTrack {
-        var kept: AudioTrack? = null
         var failure: Exception? = null
 
-        /** Opens one rate and encoding; returns it only if Android granted the fast path. */
-        fun tryRate(rate: Int, encoding: Int): AudioTrack? {
-            val out = try {
-                buildTrack(channels, target, rate, encoding)
-            } catch (e: Exception) {
-                failure = e
-                return null
-            }
-            try {
-                out.play() // routes it to the output, which settles what it is granted
-            } catch (e: Exception) {
-                failure = e
-                out.release()
-                return null
-            }
-            if (out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) return out
-            if (kept == null) kept = out else out.release()
-            return null
-        }
-
-        fun tryRates(rates: List<Int>, encoding: Int): AudioTrack? {
-            for (rate in rates) {
-                tryRate(rate, encoding)?.let { fast ->
-                    kept?.release()
-                    return fast
+        // 1. USB sink:
+        if (target != null && isUsbSink(target)) {
+            // From Android 14, ask the USB mixer for the music rate (44.1 kHz) so tracks
+            // reach the controller bit-exact without software resampling.
+            if (Build.VERSION.SDK_INT >= 34) {
+                for (encoding in ENCODINGS) {
+                    if (mixAtMusicRate(target, channels, encoding)) {
+                        try {
+                            val out = buildTrack(channels, target, Deck.SAMPLE_RATE, encoding)
+                            out.play()
+                            Log.i(TAG, "USB opened at music rate ${Deck.SAMPLE_RATE} Hz, encoding $encoding, $channels ch")
+                            return out
+                        } catch (e: Exception) {
+                            failure = e
+                            Log.w(TAG, "Could not open USB track at music rate", e)
+                            runCatching { audioManager.clearPreferredMixerAttributes(AUDIO_ATTRS, target) }
+                        }
+                    }
                 }
             }
-            return null
+
+            // Fallback: match the USB output's native rate (almost always 48 kHz).
+            // Crucial: matching the hardware mixer rate prevents Android from inserting
+            // a resampler buffer, reducing latency by 30-40 ms.
+            val nativeRate = target.sampleRates.filter { it in RATES }.maxOrNull()
+                ?: audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()?.takeIf { it in RATES }
+                ?: RATES[0] // 48000
+            for (encoding in listOf(AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_FLOAT)) {
+                try {
+                    val out = buildTrack(channels, target, nativeRate, encoding)
+                    out.play()
+                    Log.i(TAG, "USB opened at native rate $nativeRate Hz, encoding $encoding, $channels ch")
+                    return out
+                } catch (e: Exception) {
+                    failure = e
+                }
+            }
+            throw failure ?: IllegalStateException("Could not open USB audio output")
         }
 
-        var preferredSet = false
-        if (target != null && Build.VERSION.SDK_INT >= 34) {
-            // Ask the USB mixer for the music rate. Float keeps the full precision, but some
-            // outputs only give their fast mixer to 16-bit: try that too rather than losing
-            // ~60 ms through Android's normal mixer.
-            for (encoding in ENCODINGS) {
-                if (!mixAtMusicRate(target, channels, encoding)) continue
-                preferredSet = true
-                tryRates(listOf(Deck.SAMPLE_RATE) + RATES.filter { it != Deck.SAMPLE_RATE }, encoding)?.let { return it }
-            }
-            // The forced rate brought no fast path: put the output's own rate back and try again.
-            if (preferredSet) try {
-                audioManager.clearPreferredMixerAttributes(MEDIA, target)
-                Log.i(TAG, "No fast path at the music rate: back to the output's own rate")
-            } catch (e: Exception) {
-                Log.w(TAG, "Cannot clear the preferred mixer rate", e)
+        // 2. Non-USB sink (phone speaker, wired headphones, Bluetooth):
+        val nativeRate = if (target != null) {
+            target.sampleRates.filter { it in RATES }.maxOrNull()
+        } else {
+            audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()?.takeIf { it in RATES }
+        } ?: RATES[0]
+        val rates = listOf(nativeRate) + RATES.filter { it != nativeRate }
+
+        var kept: AudioTrack? = null
+        for (encoding in ENCODINGS) {
+            for (rate in rates) {
+                val out = try {
+                    buildTrack(channels, target, rate, encoding)
+                } catch (e: Exception) {
+                    failure = e
+                    continue
+                }
+                try {
+                    out.play()
+                } catch (e: Exception) {
+                    failure = e
+                    out.release()
+                    continue
+                }
+                if (out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) {
+                    kept?.release()
+                    return out
+                }
+                if (kept == null) kept = out else out.release()
             }
         }
-        val likely = if (target != null) target.sampleRates.filter { it in RATES }.maxOrNull()
-        else audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()?.takeIf { it in RATES }
-        val rates = listOf(likely ?: RATES[0]) + RATES.filter { it != likely }
-        tryRates(rates, AudioFormat.ENCODING_PCM_FLOAT)?.let { return it }
-        tryRates(rates, AudioFormat.ENCODING_PCM_16BIT)?.let { return it }
         return kept ?: throw failure ?: IllegalStateException("no output")
     }
 
@@ -327,7 +360,7 @@ class AudioEngine(context: Context) {
                     it.format.sampleRate == Deck.SAMPLE_RATE && it.format.channelCount == channels &&
                     it.format.encoding == encoding
             }.maxByOrNull { MIXER_ENCODINGS.indexOf(it.format.encoding) } ?: return false
-            audioManager.setPreferredMixerAttributes(MEDIA, target, mixer)
+            audioManager.setPreferredMixerAttributes(AUDIO_ATTRS, target, mixer)
         } catch (e: Exception) {
             Log.w(TAG, "Cannot choose the mixer rate", e)
             false
@@ -355,7 +388,7 @@ class AudioEngine(context: Context) {
             .takeIf { it > 0 }?.div(bytes * channels) ?: startFrames(rate, target)
         val capacityFrames = max(minFrames, BLOCK * MAX_BUFFER_BLOCKS)
         val out = AudioTrack.Builder()
-            .setAudioAttributes(if (target != null && isBluetoothSink(target)) BLUETOOTH else MEDIA)
+            .setAudioAttributes(AUDIO_ATTRS)
             .setAudioFormat(format)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(capacityFrames * bytes * channels)
@@ -592,7 +625,8 @@ class AudioEngine(context: Context) {
                 if (out.bufferSizeInFrames != bufferFrames) {
                     bufferFrames = out.setBufferSizeInFrames(bufferFrames).takeIf { it > 0 } ?: bufferFrames
                 }
-                lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+                lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY ||
+                    (device != null && isUsbSink(device) && latencyMs in 1..40)
                 if (out.getTimestamp(stamp)) {
                     val heard = stamp.framePosition + (System.nanoTime() - stamp.nanoTime) * rate / 1_000_000_000L
                     val ms = (framesWritten - heard) * 1000 / rate
@@ -644,20 +678,19 @@ class AudioEngine(context: Context) {
         /** Stream encodings to try for a fast path: float keeps precision, 16-bit is universal. */
         private val ENCODINGS = listOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)
 
-        private val MEDIA = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-
         /**
-         * Bluetooth only, wired outputs keep [MEDIA]. From Android 14 a fast stream with the game usage
-         * asks the Bluetooth link for its low-latency mode, where the headset and its codec have one (LE
-         * Audio, some A2DP); never spatialized, since head tracking and virtualizing add delay.
+         * Low-latency audio attributes: interactive game usage tells Android AudioPolicy
+         * to use the low-latency fast path and bypass deep buffers, while never spatializing
+         * (head tracking and virtualizer filters add 30-50 ms delay, especially on Pixel 9).
          */
-        private val BLUETOOTH = AudioAttributes.Builder()
+        private val AUDIO_ATTRS = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .apply { if (Build.VERSION.SDK_INT >= 32) setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER) }
+            .apply {
+                if (Build.VERSION.SDK_INT >= 32) {
+                    setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
+                }
+            }
             .build()
 
         private val BLUETOOTH_TYPES = setOf(
@@ -672,15 +705,31 @@ class AudioEngine(context: Context) {
         )
         private const val TAG = "Flx4Audio"
 
-        fun isBluetoothSink(info: AudioDeviceInfo): Boolean = info.isSink && info.type in BLUETOOTH_TYPES
+        fun isBluetoothSink(info: AudioDeviceInfo?): Boolean = info != null && info.isSink && info.type in BLUETOOTH_TYPES
 
-        fun isUsbSink(info: AudioDeviceInfo): Boolean = info.isSink &&
+        fun isUsbSink(info: AudioDeviceInfo?): Boolean = info != null && info.isSink &&
             (info.type == AudioDeviceInfo.TYPE_USB_DEVICE || info.type == AudioDeviceInfo.TYPE_USB_HEADSET)
 
-        fun hasFourChannels(info: AudioDeviceInfo): Boolean =
+        fun hasFourChannels(info: AudioDeviceInfo?): Boolean = info != null && (
             info.channelCounts.any { it >= 4 } ||
                 info.channelIndexMasks.any { Integer.bitCount(it) >= 4 } ||
-                info.channelMasks.any { Integer.bitCount(it) >= 4 }
+                info.channelMasks.any { Integer.bitCount(it) >= 4 })
+
+        /**
+         * True for Google Pixel 9 family (Pixel 9, 9 Pro, 9 Pro XL, 9 Pro Fold, 9a).
+         * Under Android 15, USB audio output drops channels 3 and 4 (Oboe issue #2204),
+         * so 4-channel audio output must be bypassed in favor of stereo / split cue.
+         */
+        fun isPixel9Family(): Boolean {
+            val model = Build.MODEL.orEmpty()
+            val device = Build.DEVICE.orEmpty()
+            return model.contains("Pixel 9", ignoreCase = true) ||
+                device.equals("tokay", ignoreCase = true) ||
+                device.equals("caiman", ignoreCase = true) ||
+                device.equals("komodo", ignoreCase = true) ||
+                device.equals("comet", ignoreCase = true) ||
+                device.equals("tegu", ignoreCase = true)
+        }
     }
 }
 

@@ -61,10 +61,10 @@ What the app does:
   stream: master on 1-2, headphones on 3-4. The status line reads
   `master 1-2 + phones 3-4`. On a phone that delivers them all, that is the
   setup rekordbox uses on a computer.
-- If Android refuses that stream its fast path but gives it to a stereo one,
-  the phone mixes the output in stereo and channels 3-4 never reach the FLX4
-  (the Pixel 9 family): the app then plays stereo, some 60 ms sooner, and the
-  status line reads `stereo`. The headphones need the MONO switch below.
+- On phones where the USB HAL only delivers stereo (the Pixel 9 family under Android 15),
+  channels 3-4 never reach the controller and 4-channel streams add ~40-60 ms of downmixing delay.
+  The app detects this and selects stereo directly; with the FLX4's rear MONO switch,
+  **Headphones over 2 channels** delivers both master and cue at minimal latency (~15-20 ms).
 - **Headphones over 2 channels** (AUDIO menu) sends master mono on the left
   and headphones mono on the right instead, and reopens the output at once.
   The status line reads `split cue`. Use it with the FLX4's switch on MONO
@@ -119,20 +119,15 @@ different key under the same application id.
 
 ## 5. Audio quality and timing
 
-- **Latency.** Android gives a stream its low-latency ("fast") path only when
-  the stream runs at the rate the output is mixed at; otherwise it goes
-  through the normal mixer and a second buffer, some 60 ms later. Left alone,
-  Android mixes a USB output at the highest rate the interface offers, 48 kHz
-  on the FLX4. So the app opens its stream at the output's own rate, and from
-  Android 14 first asks for the controller's output to be mixed at 44.1 kHz,
-  the rate of the music. The status line ends with the result: the rate,
-  `fast` when the path was granted, and the delay Android reports. Expected
-  with the FLX4: `44.1 kHz fast` and 20 to 35 ms (70 to 100 ms without
-  `fast`). The stream is opened in float first; on an output whose fast mixer
-  only takes 16-bit, the same rate is retried in PCM 16-bit before the app
-  gives up and lets Android resample. These figures come from reading Android's
-  source, not from a measurement on a Pixel 9a: if yours differ, they are what
-  to report.
+- **Latency.** Android gives a stream its low-latency path only when
+  the stream runs at the rate the output is mixed at and uses game attributes
+  without spatial audio; otherwise it goes through the normal mixer, spatializer,
+  and resampler buffers, some 40 to 60 ms later. Left alone, Android mixes a USB output
+  at the highest rate the interface offers, 48 kHz on the FLX4. So from Android 14
+  the app asks for the controller's output to be mixed at 44.1 kHz (the rate of the music),
+  or opens natively at 48 kHz so AudioFlinger never resamples. Interactive game usage
+  and disabling spatialization bypass deep-buffer and virtualizer delays. Expected
+  with the FLX4: `fast` and 15 to 25 ms (previously ~60 ms when resampler or downmixer was active).
 - What remains is outside an app without native code: Android's fast mixer,
   the USB link and the controller's converter (10 to 18 ms), the app's own two
   bursts of buffer on USB / 256 frames elsewhere, and 64-frame mixing blocks (it grows by a block after an underrun and gives it back

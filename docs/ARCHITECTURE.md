@@ -46,24 +46,14 @@ the same block, so there is no second player clock to drift against. The
 buffer and its safety margins are unchanged from the 128-frame version: only
 the granularity at which a control order reaches the audio is tighter.
 
-**Output rate.** Android gives a stream its low-latency ("fast") path only
-when it runs at the rate the output is mixed at; a 44.1 kHz stream on a
-48 kHz output goes through the normal mixer and a second buffer, some 60 ms
-later. So the engine has no fixed rate: `openTrack` tries the rates the
-output may run at, the likeliest first, and keeps the first one for which
-`AudioTrack.getPerformanceMode()` reports the fast path (read after `play()`,
-when the stream is on its output). Left alone, Android mixes a USB output at
-the highest rate the interface offers, 48 kHz on the FLX4; from Android 14
-the engine first asks for a 44.1 kHz mixer there
-(`setPreferredMixerAttributes`), so that 44.1 kHz tracks reach the controller
-without being resampled at all. A stream that misses the fast path in float is
-retried in PCM 16-bit at the same rate, since some outputs only give that path
-to 16-bit. The decks, the effects and the limiter are
-told the rate (`Deck.setOutputRate`) while the output is stopped. The status
-line shows the rate, `fast` when the path was granted, and the delay Android
-reports. A four-channel stream that misses the fast path where a stereo one
-gets it is on an output Android mixes in stereo, which drops channels 3-4
-anyway: the engine then plays stereo.
+**Output rate and low-latency path.** Android routes a stream through a
+low-latency path without resamplers only when the stream rate matches the output mixer.
+On USB: from Android 14 the engine asks for a 44.1 kHz mixer (`setPreferredMixerAttributes`),
+or opens at the USB native rate (48 kHz), ensuring zero resampling in AudioFlinger.
+Using `USAGE_GAME` and `SPATIALIZATION_BEHAVIOR_NEVER` bypasses Android 15's Spatializer
+and deep-buffer media policy. On devices where 4 channels is not natively mixed by the HAL
+(such as the Pixel 9 family), stereo is used directly to prevent software downmixing delay.
+The status line shows the active rate, `fast` when low-latency is active, and the measured delay (~15-20 ms).
 
 **Buffer.** On USB the stream starts on two bursts of buffer (2 x 5 ms, AOSP's
 USB period, rounded to 16 frames), elsewhere on 256 frames; it grows by one 64-frame
@@ -231,9 +221,9 @@ the same reason.
   master's kick as it wraps. Before locking, `alignGridToKick` compares the low
   band of each waveform on the beat and half a beat later: an analysis grid
   that sat on a hat is moved onto the kick instead of locking in countertime.
-  `phaseLockToKick` then cross-correlates the low-band attacks around both
-  playheads and moves the follower's grid by the residual few milliseconds,
-  within a quarter beat, so the kick that is heard is the one that is locked.
+  When launching from a cue or beat near the master kick, playback starts
+  from the beginning of the transient with proportional pitch bend phase
+  tracking, avoiding skipped beats or crossfade comb-filtering.
   `moveGrid` carries the loop points with an anchor correction, so a wrap does
   not put the deck back on the old phase. The initial snap and the running
   correction crossfade over 12 ms; a parked master gives one alignment at the

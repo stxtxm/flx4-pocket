@@ -1,18 +1,18 @@
-FLX4 Pocket 0.8.1
+FLX4 Pocket 0.8.2
 
-SYNC : les trois cas que tu as décrits sont traités :
+SYNC : le premier kick tombe pile sur le beat du master, comme sur rekordbox.
 
-- **Master à l'arrêt ou au cue** : le deck synchronisé s'aligne une fois sur la phase où le master
-  est garé, puis suit seulement son tempo. Avant, sans master en lecture, la phase n'était jamais
-  alignée du tout.
-- **Saut au moment du pressing** : l'alignement utilise maintenant une fondue de ~12 ms au lieu de
-  3 ms (les cues et les boucles gardent leur fondue courte).
-- **Décalage d'un demi-temps avec une loop** : corriger la grille déplace aussi les points IN/OUT
-  qui en sont issus ; sinon la boucle retombait hors phase à chaque tour et défaisait le SYNC.
+- **Plus de saut du premier kick** : quand tu lances un deck synchronisé, le kick démarre
+  exactement sur le beat du master au lieu de sauter un demi-temps.
+- **Correction de grille inter-pistes supprimée** : `phaseLockToKick` corrélait les waveforms de
+  deux morceaux différents, ce qui décalait la grille au hasard. Supprimé ; la correction intra-piste
+  (`alignGridToKick`) est conservée.
+- **Phase tracking proportionnel** : au lieu de sauts durs à chaque bloc, le deck rattrape le master
+  avec un pitch bend doux (±2 %, gain 1.5×). Plus de flam, plus de peigne de crossfade.
+- **Lancement quantisé près du kick** : PLAY ou CUE près du kick du master (phase ≥ 0.92) laisse
+  le transitoire d'attaque intact au lieu de couper le début.
+- **SYNC sur un deck en lecture** : alignement immédiat sur la phase du master, plus besoin
+  d'attendre que le master joue.
 
-Rappel de 0.8.0 : verrouillage de phase sur l'attaque des graves des deux waveforms (correction de
-quelques ms, plafonnée à un quart de beat), grilles posées sur un charleston décalées d'un demi-beat,
-loop quantifiée avec Q.
-
-Rappel de 0.7.9 : blocs de 64 frames, récupération du tampon après un underrun, chemin fast tenté
-en 16 bits.
+Rappel de 0.8.1 : master à l'arrêt aligné, fondue de 12 ms au pressing, loop points suivent la
+correction de grille.

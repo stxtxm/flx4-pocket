@@ -160,6 +160,7 @@ class Deck(val index: Int) {
     private var cuePreview = false
     private var syncOctave = 1.0 // 0.5 or 2.0 when the master's tempo is nearer double or half this deck's
     private var syncGrids = Double.NaN // the grids' tempo ratio the octave was chosen for
+    private var syncLaunchPending = false
     private var misses = 0
     private val sample = FloatArray(2)
 
@@ -260,6 +261,7 @@ class Deck(val index: Int) {
         cuePreview = false
         heldFxPad = -1
         padFx.enabled = false
+        syncLaunchPending = false
         releaseSyncInternal()
         resetFilters()
     }
@@ -288,9 +290,11 @@ class Deck(val index: Int) {
             // PLAY while CUE is held: the deck keeps playing once CUE is released, as on CDJs.
             if (!cuePreview) playing = false
             cuePreview = false
+            syncLaunchPending = false
             return
         }
         if (durationSec > 0 && positionSec >= durationSec - 0.05) seekToInternal(0.0)
+        syncLaunchPending = syncEnabled
         playing = true
     }
 
@@ -298,6 +302,7 @@ class Deck(val index: Int) {
     fun pause() {
         playing = false
         cuePreview = false
+        syncLaunchPending = false
     }
 
     /**
@@ -311,10 +316,12 @@ class Deck(val index: Int) {
         when {
             playing -> {
                 playing = false
+                syncLaunchPending = false
                 seekToInternal(cuePointSec)
             }
             abs(positionSec - cuePointSec) < 0.03 -> {
                 cuePreview = true
+                syncLaunchPending = syncEnabled
                 playing = true
             }
             else -> {
@@ -513,71 +520,6 @@ class Deck(val index: Int) {
     }
 
     /**
-     * An analysis grid can still be a few milliseconds off: that is the kick the DJ nudges by
-     * hand right after SYNC. Cross-correlate the attack of the low band around both playheads and
-     * move this deck's grid by that offset, within a quarter beat. The phase lock then holds the
-     * corrected kick instead of pulling it back to the analyser's rounding.
-     */
-    @Synchronized
-    private fun phaseLockToKick(master: Deck) {
-        val w = waveform ?: return
-        val mw = master.waveform ?: return
-        if (!grid.valid || !master.grid.valid || abs(w.pointsPerSecond - mw.pointsPerSecond) > 1.0) return
-        val pps = w.pointsPerSecond
-        val beat = grid.secondsPerBeat()
-        val len = min(96, (2.0 * beat * pps).toInt()).coerceAtLeast(8)
-        val centerA = (positionSec * pps).toInt()
-        val centerB = (master.positionSec * pps).toInt()
-        val maxShift = max(2, (0.25 * beat * pps).toInt())
-        val scores = DoubleArray(2 * maxShift + 1) { Double.NEGATIVE_INFINITY }
-
-        fun attack(band: ByteArray, at: Int): Int {
-            if (at < 1 || at >= band.size) return -1
-            return max(0, (band[at].toInt() and 0xFF) - (band[at - 1].toInt() and 0xFF))
-        }
-
-        var best = 0
-        var bestScore = Double.NEGATIVE_INFINITY
-        for (s in -maxShift..maxShift) {
-            var sum = 0.0
-            var n = 0
-            for (i in 0 until len) {
-                val a = attack(w.low, centerA - len / 2 + i)
-                val b = attack(mw.low, centerB - len / 2 + i + s)
-                if (a < 0 || b < 0) continue
-                sum += a.toDouble() * b
-                n++
-            }
-            if (n < len / 2) continue
-            scores[s + maxShift] = sum
-            if (sum > bestScore) {
-                bestScore = sum
-                best = s
-            }
-        }
-        if (bestScore <= 0.0) return
-        // A flat correlation (a pad with no clear drum, or a bass line on every step) says
-        // nothing: never move a grid on noise.
-        val finite = scores.filter { it.isFinite() }
-        if (finite.size < 3 || bestScore < finite.sum() / finite.size * 1.5) return
-        var shift = best.toDouble()
-        val at = best + maxShift
-        if (at > 0 && at < scores.size - 1) {
-            val a = scores[at - 1]
-            val b = scores[at]
-            val c = scores[at + 1]
-            val curve = a - 2.0 * b + c
-            if (curve < 0.0 && a.isFinite() && c.isFinite()) {
-                shift += (0.5 * (a - c) / curve).coerceIn(-1.0, 1.0)
-            }
-        }
-        // The deck's kick sits at i, the master's at i + s: a positive s means the master's
-        // drum is later, so the deck must be moved forward by -s points to meet it.
-        val seconds = -shift / pps
-        if (abs(seconds) <= beat * 0.25) moveGrid(seconds)
-    }
-
-    /**
      * TAP: the DJ taps the beat, the last tap now. The analysed tempo is far finer than a
      * finger, so when the taps agree with it (or with its half or double) it is kept, and the
      * grid only moves by half a beat if the taps fall between its beats. Otherwise the
@@ -652,7 +594,6 @@ class Deck(val index: Int) {
         // phase lock would faithfully put the follower in the master's countertime.
         alignGridToKick()
         master.alignGridToKick()
-        phaseLockToKick(master)
         syncGrids = Double.NaN // choose the octave again
         followTempo(master)
         syncEnabled = true
@@ -677,8 +618,8 @@ class Deck(val index: Int) {
             seekToInternal(snap(positionSec), SYNC_FADE)
         }
         // A stopped master has no moving beat to lock onto: align once to the phase it is parked
-        // on, then follow its tempo only. Snapping every block to a static deck would glitch.
-        if (!master.playing) alignToMasterPhase(master, SYNC_FADE)
+        // on, then follow its tempo only. If this deck is playing, align once to master immediately.
+        if (!master.playing || playing) alignToMasterPhase(master, SYNC_FADE)
         return true
     }
 
@@ -725,7 +666,7 @@ class Deck(val index: Int) {
     private fun beatShift(master: Deck): Double {
         val beat = grid.secondsPerBeat()
         val shift = BeatGrid.phaseError(beatError(master), 0.0) * beat
-        return if (positionSec + shift < 0.0) shift + beat else shift
+        return if (positionSec + shift < 0.0) -positionSec else shift
     }
 
     // ------------------------------------------------------------------
@@ -1029,13 +970,18 @@ class Deck(val index: Int) {
                 // lands on the master's.
                 val holding = cuePreview || scratching || nudge != 0.0 || abs(jogBend) > 1e-3 ||
                     abs(searchBend) > 1e-3 || adjusting || rolling
-                val alignBeats = if (quantize) 0.0 else ALIGN_BEATS
-                if (!holding && abs(error) > alignBeats) {
+                val isLaunch = syncLaunchPending
+                syncLaunchPending = false
+                val mPhase = syncMaster.phase()
+                val nearKick = isLaunch && (mPhase <= 0.08 || mPhase >= 0.92)
+                val alignBeats = ALIGN_BEATS
+                if (!holding && !nearKick && abs(error) > alignBeats) {
                     // Too far to bring back with the tempo: onto the master's beat at once,
                     // crossfaded like any jump. Closer than that the tempo holds it, without a click.
-                    // With Q, no 2 % soft-correction deadband: land on the kick itself.
                     val shift = beatShift(syncMaster) * rate
-                    if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, SYNC_FADE)
+                    if (abs(shift) >= 64.0) {
+                        if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, SYNC_FADE)
+                    }
                     val before = cursor
                     cursor += shift
                     // A half-beat correction can cross a loop point. Wrap back into the loop so the
@@ -1048,9 +994,10 @@ class Deck(val index: Int) {
                     if (!src.hasFrame(cursor)) src.seek(positionSec)
                     error = 0.0
                 }
-                val bend = if (holding) 0.0 else error
-                syncFactor * (1.0 + (bend * 0.5).coerceIn(-0.004, 0.004))
+                val bend = if (holding) 0.0 else (error * 1.5).coerceIn(-0.02, 0.02)
+                syncFactor * (1.0 + bend)
             } else {
+                syncLaunchPending = false
                 syncFactor
             }
             // Time constants, not per-block gains: the feel stays the same if the mixer's block

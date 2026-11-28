@@ -1920,7 +1920,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "headphones"
             AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET ->
-                if (AudioEngine.hasFourChannels(device)) "USB, master + headphones" else "USB, stereo"
+                if (AudioEngine.hasFourChannels(device) && !AudioEngine.isPixel9Family()) "USB, master + headphones" else "USB, stereo"
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth, latency!"
             else -> "output"
         }
