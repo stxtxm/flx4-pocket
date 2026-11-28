@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.6
+
+### Fixed
+
+- **Silence on the Pixel 9a speaker with no controller:** native AAudio's exclusive DIRECT stream
+  could open and stay silent on the phone's built-in output. AAudio is now reserved for explicitly
+  selected USB and Bluetooth outputs; "Phone default" and built-in speakers use the stable
+  AudioTrack path again. Controller and Bluetooth latency are unchanged.
+
 ## 0.8.5
 
 - Multi-band techno/house beat grid engine (`|grid6` cache key): replaced the single leaky 120 Hz 1-pole low-pass with twin 2nd-order Butterworth filters (`125 Hz` sub-kick and `360 Hz` kick punch, yielding a `125–360 Hz` beater/sweep band that rejects offbeat hi-hats, rides, and `> 1 kHz` pre-shifted claps while distinguishing kick attacks from sustained offbeat basslines).

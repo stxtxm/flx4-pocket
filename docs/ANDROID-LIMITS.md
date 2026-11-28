@@ -130,11 +130,11 @@ different key under the same application id.
   mixing adds delay. Buffers start near two hardware bursts (~8–10 ms) with a
   real-time `SCHED_FIFO` callback thread and XRun-adaptive growth/shrink.
   What remains is Android's fast mixer / USB isochronous transport plus the
-  controller's DAC (~10–15 ms hardware floor), with `AudioTrack` kept as an
-  automatic fallback on Android 8.0 (API 26) or if AAudio fails to open. On
-  phone speakers/wired outputs (`PROFILE_DIRECT`), native AAudio probes
-  unspecified-rate `EXCLUSIVE` MMAP and starts at a 1-burst (~4 ms) floor with
-  early buffer trimming at callback #8.
+  controller's DAC (~10–15 ms hardware floor), with `AudioTrack` used for the
+  phone's own speaker and "Phone default" and as an automatic fallback on
+  Android 8.0 (API 26) or if AAudio fails to open. An exclusive DIRECT AAudio
+  stream on the Pixel 9a's built-in speaker could open but emit no sound, so
+  it is no longer attempted there.
 - **Bluetooth.** Classic Bluetooth audio (A2DP) adds 150 to 300 ms that no app
   can remove: it is the codec, the radio and the headset's own buffer. From
   0.8.4, `PROFILE_BLUETOOTH` probes unspecified/44.1/48 kHz AAudio with

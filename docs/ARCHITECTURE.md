@@ -45,23 +45,24 @@ drive it with an in-memory source.
 `AudioEngine` mixes both decks into unified 64-frame blocks (1.4 ms at 44.1 kHz,
 1.3 ms at 48 kHz), so there is no second player clock to drift against. On Android
 8.1+ (API 27+), it prefers native **AAudio** (`AAudioOutput` +
-`aaudio_output.cpp`, statically STL-free with `dlopen("libaaudio.so")`), falling
-back to a high-priority `AudioTrack` thread only on API 26 or if AAudio fails
-to open.
+`aaudio_output.cpp`, statically STL-free with `dlopen("libaaudio.so")`) on
+explicitly selected USB and Bluetooth outputs, falling back to a high-priority
+`AudioTrack` thread for the phone's own speaker and "Phone default" (where an
+exclusive DIRECT stream could open but stay silent on the Pixel 9a), on API 26,
+or if AAudio fails to open.
 
 **Output rate and low-latency path.** Android routes a stream through its
 fast low-latency path (`PERFORMANCE_MODE_LOW_LATENCY`, `MMAP`/`EXCLUSIVE` or
 fast `SHARED`, and `SCHED_FIFO` callback priority) only when the stream format
 and rate match the HAL without software resampling or spatial processing.
-`tryStartAAudio` uses profile-aware probing (`PROFILE_DIRECT`, `PROFILE_USB`,
-`PROFILE_BLUETOOTH`): on USB interfaces such as the DDJ-FLX4 it probes
-`EXCLUSIVE` and `SHARED` modes across native/unspecified rates and formats and
+`tryStartAAudio` uses profile-aware probing (`PROFILE_USB`,
+`PROFILE_BLUETOOTH`) for those two output families only: on USB interfaces such
+as the DDJ-FLX4 it probes `EXCLUSIVE` and `SHARED` modes across native/unspecified rates and formats and
 falls back to Android 14+ `getSupportedMixerAttributes` /
-`setPreferredMixerAttributes` with `USAGE_MEDIA`; on phone speakers/wired
-outputs it tries unspecified `EXCLUSIVE` MMAP first (`USAGE_GAME`) so the HAL
-picks its lowest-latency native rate directly; on Bluetooth it probes
+`setPreferredMixerAttributes` with `USAGE_MEDIA`; on Bluetooth it probes
 unspecified/44.1/48 kHz with `USAGE_GAME` to request Android 13+ BT
-Low-Latency / LE Audio Game Mode. Both AAudio candidate selection and
+Low-Latency / LE Audio Game Mode. The phone's built-in speaker and "Phone
+default" keep the `AudioTrack` path. Both AAudio candidate selection and
 `AudioTrack` fallback avoid 4-channel streams where the HAL does not mix them
 natively (such as the Pixel 9 family). The status line shows `AAudio` / `fast`
 when low-latency is active, sample rate, and measured output delay.

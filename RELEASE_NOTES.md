@@ -1,6 +1,15 @@
-FLX4 Pocket 0.8.5
+FLX4 Pocket 0.8.6
 
-- Analyse rythmique multi-bandes pour la techno et la house (`|grid6`) : double filtre Butterworth (125 Hz sub + 360 Hz frappe de kick, bande attaque 125–360 Hz) qui isole l'attaque et la crête du kick sans être trompée par les pre-claps décalés, hi-hats, rumble ou lignes de basse offbeat.
-- Tempo et grille stables sur toute la durée du morceau : détection multi-horizons sans repliement et balayage fin à ~1 ms (empêche aussi les morceaux techno 140+ BPM de basculer à moitié tempo, et ignore les intros sans kick pour le verrouillage d'octave).
-- Recalage au jog conservé sous Beat Sync : corriger un kick à l'oreille ou au doigt (jog bend, scratch, drag sur la waveform, boutons bend, ou micro-calage à l'arrêt) garde votre décalage de phase verrouillé avec le master au lieu de vous redécaler dès que vous lâchez le jog ; un nouvel appui sur SYNC réaligne grille sur grille.
-- Lancement quantifié dynamique qui suit les variations de tempo du master pendant l'attente du temps, et protection du TAP manuel contre l'écrasement par l'analyse en arrière-plan.
+Correctif audio : le Haut-parleur du Pixel 9a reçoit à nouveau le son quand aucun contrôleur ni
+enceinte externe n'est branché.
+
+- Le chemin AAudio exclusif (`PROFILE_DIRECT`, `USAGE_GAME`, tampon d'un burst) n'est plus utilisé
+  que pour une sortie USB ou Bluetooth explicitement choisie. Sur le Haut-parleur interne du Pixel,
+  il pouvait s'ouvrir sans jamais émettre de son.
+- "Telephone / sortie par défaut" repasse donc par AudioTrack, le chemin stable des versions 0.7.x.
+  Le FLX4 et le Bluetooth gardent AAudio et leur latence réduite.
+
+Rappel 0.8.5 : grille multi-bandes techno/house, calage du kick à ~1 ms, décalage de jog conservé
+sous Beat Sync, lancement quantifié dynamique.
+
+Rappel 0.8.4 : native AAudio, Bluetooth et sortie directe à faible latence, jog plus réactif.

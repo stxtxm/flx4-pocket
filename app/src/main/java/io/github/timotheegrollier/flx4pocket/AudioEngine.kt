@@ -224,7 +224,11 @@ class AudioEngine(context: Context) {
         // channels 3-4 and forces software downmixing (~60 ms penalty). Use stereo directly.
         val quad = target != null && hasFourChannels(target) && !splitCue && !isPixel9Family()
         try {
-            if (AAudioOutput.isSupported && tryStartAAudio(if (quad) 4 else 2, target)) {
+            // AAudio's exclusive DIRECT path is for the controller and Bluetooth, where the
+            // low-latency MMAP stream matters. On a phone's own speaker it can open but stay
+            // silent (Pixel 9a), so the built-in output keeps the proven AudioTrack path.
+            val aaudioTarget = target != null && (isUsbSink(target) || isBluetoothSink(target))
+            if (aaudioTarget && AAudioOutput.isSupported && tryStartAAudio(if (quad) 4 else 2, target)) {
                 return
             }
 
