@@ -223,29 +223,40 @@ the same reason.
   so is 80 against 160), recomputed every block so it follows the master's
   tempo; the octave it picked holds while the master's grid stays the same.
   A synced deck locks to the master's grid as on rekordbox: `BpmAnalyzer.Onsets`
-  tracks ~1 ms fine-resolution full-band and kick-band energy (`|grid5`
-  analysis cache), sweeps to refine tempo across the whole track, and places
-  `anchorSec` on the 20% rising edge of the initial attack click/transient
-  preceding the kick sub swell. In `AudioSource`, initial streaming writes use
-  sequential decoded frame indices and compensate initial container PTS offsets
-  on seeks so `PcmRing`, `TrackBuffer`, and `BpmAnalyzer` align sample-for-sample.
-  When launching a paused synced deck via `PLAY` with Quantize enabled, `Deck`
-  arms a sample-accurate launch (`syncLaunchPending` / `syncDelayFrames`) and
-  waits until the exact frame the master hits a shared beat (across 0.5x, 1x,
-  or 2x octaves) so Beat 1's kick starts intact on the master's kick without
-  chopping the attack or skipping to Beat 2; only within `0.006` beats (~3 ms at
-  120 BPM) right after the beat does playback start immediately from sample 0
-  and catch up smoothly via a temporary pitch bend (`<= ±5%`). Pressing `SYNC` while a deck is already
-  playing aligns directly along the shortest phase path (`alignToMasterPhase`)
-  without pre-snapping to the follower's own grid, avoiding double jumps near
-  half-beat. Before locking, `alignGridToKick` compares the low band on the beat
-  and half a beat later so a grid on a hat shifts onto the kick. For jumps or
-  already-playing decks more than 2 % of a beat off, the playhead lands on the
-  master's beat crossfaded over 3 ms (12 ms on initial engage); under 2 %,
-  smooth speed bend holds phase without moving the playhead. A jog, a scratch,
-  a beat roll or a loop point held under the jog is left alone, and phase
-  re-locks once released. A settled loop aligns like the rest of the deck so
-  its first kick stays on the master's kick as it wraps.
+  tracks both ~5.8 ms coarse and ~1 ms fine multi-band energy (`|grid6`
+  analysis cache) using dual 2nd-order Butterworth filters (`125 Hz` sub-kick
+  and `360 Hz` punch, isolating the `125–360 Hz` kick beater/sweep band away
+  from offbeat hats and pre-shifted claps), fits tempo cleanly across
+  progressive horizons, refines over core + full-track sweeps, and anchors on
+  the 30% rising punch front into the kick crest. Manual `TAP` grids (`tapGrid`)
+  are guarded against late background analysis completion. In `AudioSource`,
+  initial streaming writes use sequential decoded frame indices and compensate
+  initial container PTS offsets on seeks so `PcmRing`, `TrackBuffer`, and
+  `BpmAnalyzer` align sample-for-sample. When launching a paused synced deck via
+  `PLAY` with Quantize enabled, `Deck` arms a live dynamic launch check
+  (`syncLaunchPending` / `syncLaunchWaiting`) that follows the master's real-time
+  tempo and phase until the exact sample the master hits a shared beat (across
+  0.5x, 1x, or 2x octaves) so Beat 1's kick starts intact on the master's kick
+  without chopping the attack or skipping to Beat 2; only within `0.006` beats
+  (~3 ms at 120 BPM) right after the beat does playback start immediately from
+  sample 0 and catch up smoothly via a temporary pitch bend (`<= ±4%`). Pressing
+  `SYNC` while a deck is already playing aligns directly along the shortest
+  phase path (`alignToMasterPhase`) without pre-snapping to the follower's own
+  grid, avoiding double jumps near half-beat. Before locking (and when a refined
+  grid arrives while synced), `alignGridToKick` scans evenly across the entire
+  loaded waveform comparing sharp low-band attack rise on beat vs half-beat so
+  30 s kickless intros or offbeat basslines do not corrupt a valid grid. For
+  jumps or already-playing decks more than 2 % of a beat off, the playhead
+  lands on the master's beat crossfaded over 3 ms (12 ms on initial engage);
+  under 2 %, smooth speed bend holds phase without moving the playhead.
+  When the DJ turns the jog wheel, searches, holds pitch nudge, or scratches /
+  drags the waveform on a synced deck, Sync yields while the platter moves and
+  stores the resulting phase delta (`syncPhaseOffset`) upon release instead of
+  pulling the kick back onto a slightly misaligned grid (including paused
+  micro-jog kick placement within `±0.20` beats); pressing `SYNC` afresh or
+  `TAP` resets the offset to zero beat-to-beat lock. A beat roll or loop point
+  held under the jog is likewise left alone, and a settled loop aligns like
+  the rest of the deck so its first kick stays on the master's kick as it wraps.
   `moveGrid` carries the loop points with an anchor correction, so a wrap does
   not put the deck back on the old phase. The initial snap and the running
   correction crossfade over 12 ms; a parked master gives one alignment at the
@@ -294,36 +305,48 @@ the library until their track is loaded and analysed again.
 ## Beat grid
 
 Sync, quantize, loops and the drawn grid all rest on one tempo and the time
-of one beat. A grid that is 0.05 BPM off is 115 ms off after five minutes, so
-`BpmAnalyzer` works for thousandths of a BPM:
+of one beat. A grid that is 0.05 BPM off drifts 115 ms after five minutes, so
+`BpmAnalyzer` works at dual resolution (5.8 ms coarse + ~1 ms fine, persisted
+under `|grid6`) down to sub-millihertz kick locking:
 
-1. Onset envelopes: the rise of the log energy per 5.8 ms frame, minus its
-   local mean. A one-pole low pass at 120 Hz gives a second envelope for the
-   phase, where the kick and the bass are, so an offbeat hat does not move the
-   grid.
-2. Tempo: autocorrelation up to four beats of the slowest tempo. A lag scores
-   with its 2, 3 and 4 multiples (a beat also repeats after a bar), each value
-   summed with its neighbours since a beat is rarely a whole number of
-   frames. The four strongest peaks are kept, not just the shortest: a
-   syncopated bar can make a multiple look stronger than the beat.
-3. One octave: every candidate folds into 70–180 BPM by doubling or halving,
-   so a track is 80 when it is 80 (sync still treats 80 and 160 as one tempo)
-   and 174 is never 87.
-4. Exact period: a 64-bin phase histogram of the envelope over the whole
-   stretch scores a candidate; the search runs ±3.5 % then ±0.2 % around the
-   fold. A comb only peaks when its period holds for minutes, and a hundredth
-   of a BPM is a few milliseconds over that stretch.
-5. Anchor: the kick envelope folded onto one beat; the centre of mass of its
-   three busiest frames is the beat, finer than one frame.
-6. The final analysis keeps the octave the one-minute preview published, so a
-   grid never flips to half or double tempo while the track plays.
+1. Multi-band filtering and envelopes: dual 2nd-order Butterworth low-pass
+   biquads split sub-kick (`< 125 Hz`) and kick punch (`< 360 Hz`) from full-band
+   audio, isolating a `125–360 Hz` kick beater/sweep band (`punch - kick`). Each
+   energy curve uses a scale-invariant normalized log-flux minus its local
+   background, and coarse frames blend normalized punch (45 %), kick (35 %) and
+   full-band (20 %) onset curves.
+2. Tempo: autocorrelation up to four beats of the slowest tempo. Each lag
+   scores with its 2, 3 and 4 multiples summed with neighbours. The eight
+   strongest lag peaks are extracted and folded alongside their half/double
+   octaves into 70–180 BPM (80 stays 80; 174 is not halved to 87).
+3. Octave disambiguation & progressive comb fitting: to prevent aliasing narrow
+   multi-minute comb peaks, `fitPeriod` first sweeps ±3.5 % over the most active
+   26 s slice (`COMB_WIDE_BINS = 32`), zooms to ±0.45 % over 95 s, and refines
+   over the entire track (up to ten minutes) with a 64-bin comb. Half/double
+   candidates are checked with `hasAlternatingBeatPulse` in kick-dominant bands
+   plus ACF ratio so 140–178 BPM techno tracks never collapse to half-tempo while
+   true 80 BPM rhythms stay at 80 BPM.
+4. Fine ~1 ms sweep (`refineFinePeriod`): salient local maxima of the
+   kick/punch/beater onset mix sweep ±0.50 % on the densest 45 s core, then
+   narrow full-track triangular fold kernels down to ±2 ms, holding tempo drift
+   within ~1 ms across five-to-ten-minute sets.
+5. Kick-crest anchor (`anchorFineTransient`): diode peak-hold envelopes remove
+   50–120 Hz zero-crossing ripples without pre-attack delay, and linear amplitude
+   flux selects the true kick beat (immune to silence-to-bass ratio distortion on
+   thick offbeat basslines). Inside `[-30 ms .. +12 ms]`, the `< 360 Hz` punch +
+   `125–360 Hz` beater curve pinpoints the kick impact away from `> 1 kHz`
+   pre-shifted claps and open hats, locking `anchorSec` to the 30 % steep rising
+   front into the kick crest.
+6. Octave stability: the final analysis keeps the one-minute preview's octave
+   (`sameOctave`) only when the preview itself exceeded `MIN_PREVIEW_OCTAVE_CONFIDENCE`
+   (1.45), preventing a 45 s kickless intro from locking a wrong half/double
+   octave.
 
-Known limits: a breakbeat whose off-beat kicks outweigh its snares can anchor
-half a beat off; TAP (three taps or more) fixes that without touching the
-tempo, see `Deck.tapGrid`. A very sparse or very syncopated track can still be
-read at the wrong octave: the track menu's **Halve the BPM** and **Double the
-BPM** rewrite that grid in the cache, and the deck playing it takes it at
-once.
+Known limits: rubato, live drummers without click tracks, or major mid-track BPM
+edits remain outside a single-BPM grid; TAP (three taps or more, protected from
+background analysis overwrites via `gridTapped`) aligns phase or tempo cleanly,
+and the track menu's **Halve the BPM** / **Double the BPM** rewrites octaves in
+place.
 
 ## Waveform drawing
 
@@ -391,8 +414,10 @@ destroyed.
 
 | Thread | Work |
 | --- | --- |
-| main | UI, MIDI events, transport calls |
-| `flx4-mixer` (urgent audio) | mix loop, AudioTrack writes |
+| main | UI, MIDI LED/toast updates, non-performance controls |
+| MIDI reader | decodes FLX4 bytes at audio priority, dispatches transport/jog/pads directly when unblocked |
+| AAudio callback (`SCHED_FIFO`) | real-time native `onData` callback calling `AudioEngine.renderAAudioChunk` |
+| `flx4-mixer` (urgent audio) | mix loop + `AudioTrack` writes (API 26 / fallback when AAudio unavailable) |
 | `flx4-decode`, one per deck | MediaExtractor + MediaCodec + ring writes, until the track buffer is complete |
 | `flx4-fill`, one per deck (background priority) | whole-track decode into the `TrackBuffer` |
 | `flx4-recorder`, while REC is on | PCM conversion and file writes |

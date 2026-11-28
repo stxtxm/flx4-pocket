@@ -1575,7 +1575,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 TrackAnalyzer.analyze(
                     this, track, cache, stale,
                     onWaveform = { waveform -> ui.post { if (!stale()) deck.waveform = waveform } },
-                    onGrid = { grid -> ui.post { if (!stale()) deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence) } }
+                    onGrid = { grid -> ui.post { if (!stale()) deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true) } }
                 )
             } catch (e: Exception) {
                 ui.post {

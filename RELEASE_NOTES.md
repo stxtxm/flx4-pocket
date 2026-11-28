@@ -1,6 +1,6 @@
-FLX4 Pocket 0.8.4
+FLX4 Pocket 0.8.5
 
-- Beat Sync haute précision sur l'attaque du kick (`|grid5`) : analyse fine à ~1 ms (`BpmAnalyzer`) qui isole la frappe du kick et cale la grille exactement sur le front montant initial avant le sub, et correction d'offset PTS du décodeur MP3/AAC dans `AudioSource` pour supprimer tout décalage résiduel.
-- Lancement quantifié plus strict : tolérance réduite à 3 ms (`0.006` temps) pour éviter tout double-kick lorsque PLAY est pressé juste après le temps du master.
-- Jogs plus réactifs et précis pour recaler le son à l'oreille (bend plus franc et soutenu, dispatch MIDI direct non bloqué par les LEDs/toasts).
-- Latence réduite en Bluetooth et sur le haut-parleur / jack du téléphone grâce au sondage AAudio par profil (`PROFILE_DIRECT`, `PROFILE_BLUETOOTH`, `USAGE_GAME` basse latence Android 13+, démarrage sur 1 burst et réduction immédiate du buffer au callback #8).
+- Analyse rythmique multi-bandes pour la techno et la house (`|grid6`) : double filtre Butterworth (125 Hz sub + 360 Hz frappe de kick, bande attaque 125–360 Hz) qui isole l'attaque et la crête du kick sans être trompée par les pre-claps décalés, hi-hats, rumble ou lignes de basse offbeat.
+- Tempo et grille stables sur toute la durée du morceau : détection multi-horizons sans repliement et balayage fin à ~1 ms (empêche aussi les morceaux techno 140+ BPM de basculer à moitié tempo, et ignore les intros sans kick pour le verrouillage d'octave).
+- Recalage au jog conservé sous Beat Sync : corriger un kick à l'oreille ou au doigt (jog bend, scratch, drag sur la waveform, boutons bend, ou micro-calage à l'arrêt) garde votre décalage de phase verrouillé avec le master au lieu de vous redécaler dès que vous lâchez le jog ; un nouvel appui sur SYNC réaligne grille sur grille.
+- Lancement quantifié dynamique qui suit les variations de tempo du master pendant l'attente du temps, et protection du TAP manuel contre l'écrasement par l'analyse en arrière-plan.

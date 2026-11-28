@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.5
+
+- Multi-band techno/house beat grid engine (`|grid6` cache key): replaced the single leaky 120 Hz 1-pole low-pass with twin 2nd-order Butterworth filters (`125 Hz` sub-kick and `360 Hz` kick punch, yielding a `125–360 Hz` beater/sweep band that rejects offbeat hi-hats, rides, and `> 1 kHz` pre-shifted claps while distinguishing kick attacks from sustained offbeat basslines).
+- Drift-free tempo & progressive comb search: scale-invariant log-flux (`envelope`), 8-candidate ACF folding with half/double kick-pulse disambiguation (preventing `140–155 BPM` techno tracks from halving to `70–77 BPM`), progressive-horizon comb fitting (`fitPeriod`) so long tracks never alias narrow peaks, and core + full-track fine ~1 ms triangular sweeps down to a `±2 ms` kernel (`refineFinePeriod`).
+- Sub-millisecond kick-crest anchoring: causal diode peak-hold envelopes eliminate `50–120 Hz` zero-crossing ripples, linear amplitude flux prevents offbeat silence-to-bass ratio distortion, and `anchorFineTransient` locks cleanly onto the `30%` steep rising edge climbing into the kick punch crest.
+- Persistent DJ jog/scratch phase offset on synced decks: nudging the outer jog ring (`bend`), `SHIFT + jog`, touch pitch bend, or scratching/dragging the waveform while synced (`syncPhaseOffset`) holds the DJ's kick alignment across tempo changes, cues, and loops instead of snapping back on release; fine paused jog cues within `±0.20` beats launch at that offset too, while a fresh `SYNC` press or `TAP` resets beat-to-beat lock.
+- Dynamic live-tracked quantized `PLAY` wait (`syncLaunchWaiting`), whole-track peak-rise `alignGridToKick()` scan (immune to intro-only offbeat bass), `previewConfidence >= 1.45` octave-lock guard in `TrackAnalyzer`, and protection of manual `TAP` grids (`gridTapped`) against late background analysis callbacks.
+
 ## 0.8.4
 
 - Sub-millisecond kick-precision beat grid: `BpmAnalyzer` now tracks ~1 ms fine-resolution full-band and kick-band onsets (`|grid5` cache key), sweeps to refine tempo against multi-minute drift, and locks the beat anchor onto the initial 20% rising transient edge preceding the sub-bass swell.

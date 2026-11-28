@@ -196,6 +196,149 @@ class BpmAnalyzerTest {
     }
 
     @Test
+    fun `house track with pre-shifted claps and offbeat open hats anchors on the kick crest`() {
+        val rate = 44100
+        val bpm = 126.0
+        val first = 0.237
+        val periodSec = 60.0 / bpm
+        val noise = java.util.Random(42)
+        val onsets = BpmAnalyzer.Onsets(rate)
+        val block = FloatArray(rate * 2)
+        var beatIdx = -1
+        for (second in 0 until 60) {
+            for (f in 0 until rate) {
+                val t = second + f.toDouble() / rate
+                val rel = t - first
+                val curBeat = kotlin.math.floor(rel / periodSec).toInt()
+                if (rel >= 0.0) beatIdx = curBeat
+                val since = ((rel % periodSec) + periodSec) % periodSec
+                val prevDist = periodSec - since
+
+                // Punchy house kick: 240->52 Hz pitch drop + body
+                val kickEnv = if (rel >= 0.0) Math.exp(-since * 18.0) else 0.0
+                val kickPhase = 2.0 * Math.PI * (52.0 * since + 190.0 * 0.014 * (1.0 - Math.exp(-since / 0.014)))
+                val kick = kickEnv * Math.sin(kickPhase) * 0.85
+
+                // Pre-shifted sharp 1.8 kHz clap hitting 16 ms BEFORE beat 2 and 4 (common house groove)
+                val clapCenter = if (beatIdx % 2 == 0) prevDist - 0.016 else 1.0
+                val clapSince = kotlin.math.max(0.0, 0.016 - prevDist)
+                val clap = if (beatIdx >= 0 && beatIdx % 2 == 0 && prevDist in 0.0..0.016) {
+                    Math.sin(2.0 * Math.PI * 1800.0 * clapSince) * (noise.nextDouble() * 0.5 + 0.5) * 0.75 * Math.exp(-clapSince * 60.0)
+                } else 0.0
+
+                // Crisp open hi-hat on the offbeat (0.5 beat)
+                val sinceHat = ((since - periodSec * 0.5 + periodSec) % periodSec)
+                val hat = (noise.nextDouble() - 0.5) * 0.6 * Math.exp(-sinceHat * 35.0)
+
+                val v = (kick + clap + hat).toFloat().coerceIn(-1f, 1f)
+                block[f * 2] = v
+                block[f * 2 + 1] = v
+            }
+            onsets.add(block, rate)
+        }
+        val grid = onsets.estimate()!!
+        assertEquals(bpm, grid.bpm, 0.02)
+        assertOnBeat(grid.anchorSec, expected = first, bpm = bpm, maxDeltaSec = 0.0025)
+    }
+
+    @Test
+    fun `142 bpm rolling-rumble techno does not halve to 71 bpm and locks on the kick`() {
+        val rate = 44100
+        val bpm = 142.0
+        val first = 0.145
+        val periodSec = 60.0 / bpm
+        val noise = java.util.Random(7)
+        val onsets = BpmAnalyzer.Onsets(rate)
+        val block = FloatArray(rate * 2)
+        for (second in 0 until 75) {
+            for (f in 0 until rate) {
+                val t = second + f.toDouble() / rate
+                val rel = t - first
+                val beatNum = kotlin.math.floor(rel / periodSec).toInt()
+                val since = ((rel % periodSec) + periodSec) % periodSec
+                // Hard kick on every beat + rumble sub tail + alternate bar perc on beats 2 & 4
+                val kick = Math.exp(-since * 16.0) *
+                    Math.sin(2.0 * Math.PI * (48.0 * since + 150.0 * 0.016 * (1.0 - Math.exp(-since / 0.016)))) * 0.8
+                val rumble = if (since in 0.11..0.38) {
+                    0.45 * Math.sin(2.0 * Math.PI * 52.0 * since) * Math.sin(Math.PI * (since - 0.11) / 0.27)
+                } else 0.0
+                val perc = if (beatNum % 2 == 1 && since < 0.08) {
+                    (noise.nextDouble() - 0.5) * 0.5 * Math.exp(-since * 45.0)
+                } else 0.0
+                val v = (kick + rumble + perc).toFloat().coerceIn(-1f, 1f)
+                block[f * 2] = v
+                block[f * 2 + 1] = v
+            }
+            onsets.add(block, rate)
+        }
+        val grid = onsets.estimate()!!
+        assertEquals("142 BPM stays in upper club octave, not halved to 71", bpm, grid.bpm, 0.05)
+        assertOnBeat(grid.anchorSec, expected = first, bpm = bpm, maxDeltaSec = 0.0025)
+    }
+
+    @Test
+    fun `tech-house track with thick offbeat sub bass anchors on the kick, not the bassline`() {
+        val rate = 44100
+        val bpm = 126.0
+        val first = 0.112
+        val periodSec = 60.0 / bpm
+        val onsets = BpmAnalyzer.Onsets(rate)
+        val block = FloatArray(rate * 2)
+        for (second in 0 until 60) {
+            for (f in 0 until rate) {
+                val t = second + f.toDouble() / rate
+                val since = (((t - first) % periodSec) + periodSec) % periodSec
+                // Tight punchy 65 ms kick on beat
+                val kick = Math.exp(-since * 32.0) *
+                    Math.sin(2.0 * Math.PI * (55.0 * since + 220.0 * 0.012 * (1.0 - Math.exp(-since / 0.012)))) * 0.9
+                // Thick sustained offbeat bassline at 0.5 beat (soft attack, long sustain)
+                val sinceBass = ((since - periodSec * 0.5 + periodSec) % periodSec)
+                val bassEnv = (1.0 - Math.exp(-sinceBass / 0.018)) * Math.exp(-sinceBass * 5.0)
+                val bass = bassEnv * Math.sin(2.0 * Math.PI * 75.0 * sinceBass) * 0.75
+                val v = (kick + bass).toFloat().coerceIn(-1f, 1f)
+                block[f * 2] = v
+                block[f * 2 + 1] = v
+            }
+            onsets.add(block, rate)
+        }
+        val grid = onsets.estimate()!!
+        assertEquals(bpm, grid.bpm, 0.03)
+        assertOnBeat(grid.anchorSec, expected = first, bpm = bpm, maxDeltaSec = 0.0025)
+    }
+
+    @Test
+    fun `five-minute club track with long kickless intro and breakdown holds kick precision to the end`() {
+        val rate = 44100
+        val bpm = 124.73
+        val first = 0.310
+        val periodSec = 60.0 / bpm
+        val noise = java.util.Random(99)
+        val onsets = BpmAnalyzer.Onsets(rate)
+        val block = FloatArray(rate * 2)
+        for (second in 0 until 300) {
+            val hasKick = (second in 50 until 150) || (second in 190 until 290)
+            for (f in 0 until rate) {
+                val t = second + f.toDouble() / rate
+                val since = (((t - first) % periodSec) + periodSec) % periodSec
+                val kick = if (hasKick) {
+                    Math.exp(-since * 16.0) *
+                        Math.sin(2.0 * Math.PI * (52.0 * since + 180.0 * 0.014 * (1.0 - Math.exp(-since / 0.014)))) * 0.85
+                } else 0.0
+                val sinceHat = ((since - periodSec * 0.5 + periodSec) % periodSec)
+                val hat = (noise.nextDouble() - 0.5) * 0.35 * Math.exp(-sinceHat * 55.0)
+                val v = (kick + hat).toFloat().coerceIn(-1f, 1f)
+                block[f * 2] = v
+                block[f * 2 + 1] = v
+            }
+            onsets.add(block, rate)
+        }
+        val grid = onsets.estimate()!!
+        assertEquals(bpm, grid.bpm, 0.01)
+        val late = first + Math.round((275.0 - first) / periodSec) * periodSec
+        assertOnBeat(grid.anchorSec + Math.round((late - grid.anchorSec) / (60.0 / grid.bpm)) * (60.0 / grid.bpm), expected = late, bpm = bpm, maxDeltaSec = 0.0025)
+    }
+
+    @Test
     fun `rejects silence`() {
         val estimate = BpmAnalyzer.estimate(FloatArray(1000), 100.0)
         assertEquals(null, estimate)

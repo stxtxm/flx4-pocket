@@ -189,6 +189,7 @@ class AnalysisCache(context: Context) {
     fun get(track: Track): BpmAnalyzer.Result? {
         // Grids from older analysers still label the library until the track is played again.
         val parts = (preferences.getString(key(track) + GRID, null)
+            ?: preferences.getString(key(track) + LEGACY_GRID_5, null)
             ?: preferences.getString(key(track) + LEGACY_GRID, null)
             ?: preferences.getString(key(track), null))
             ?.split('|') ?: return null
@@ -262,7 +263,8 @@ class AnalysisCache(context: Context) {
     private fun key(track: Track): String = "${track.uri}|${track.lastModified}"
 
     private companion object {
-        const val GRID = "|grid5"
+        const val GRID = "|grid6"
+        const val LEGACY_GRID_5 = "|grid5"
         const val LEGACY_GRID = "|grid4"
         const val INFO = "|info"
         const val KEY = "|key"
@@ -295,13 +297,18 @@ object TrackAnalyzer {
         var gridDone = cachedGrid != null
         var previewed = false
         var previewBpm = 0.0
+        var previewConfidence = 0.0
         var duration = 0.0
         fun finishGrid() {
             gridDone = true
             val estimate = onsets?.estimate() ?: return
-            // Keep the octave the preview published: a grid that reads 128 and then 256
-            // while the track plays would double the deck under the DJ.
-            val bpm = BpmAnalyzer.sameOctave(estimate.bpm, previewBpm)
+            // Keep the octave the preview published only when the preview itself saw a solid beat,
+            // so a 45 s kickless intro cannot trap a 140 BPM track in a noisy half-tempo preview.
+            val bpm = if (previewConfidence >= MIN_PREVIEW_OCTAVE_CONFIDENCE) {
+                BpmAnalyzer.sameOctave(estimate.bpm, previewBpm)
+            } else {
+                estimate.bpm
+            }
             val result = BpmAnalyzer.Result(bpm, estimate.anchorSec, estimate.confidence, duration)
             cache.put(track, result)
             onGrid(result)
@@ -324,6 +331,7 @@ object TrackAnalyzer {
                     previewed = true
                     energy.estimate()?.let {
                         previewBpm = it.bpm
+                        previewConfidence = it.confidence
                         onGrid(BpmAnalyzer.Result(it.bpm, it.anchorSec, it.confidence, durationSec))
                     }
                 }
@@ -339,6 +347,7 @@ object TrackAnalyzer {
     }
 
     private const val PREVIEW_SECONDS = 60.0
+    private const val MIN_PREVIEW_OCTAVE_CONFIDENCE = 1.45
 
     /** The grid comes from the whole track (a long intro no longer spoils it); capped so a two-hour mix stays cheap. */
     private const val GRID_SECONDS = 600.0

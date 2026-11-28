@@ -171,8 +171,12 @@ different key under the same application id.
   music collection and on synthesised rhythms. It will be wrong on rubato,
   live drums or tempo changes, and a breakbeat whose off-beat kicks dominate
   can get a grid half a beat off: three taps on TAP move it onto the beat
-  without changing the tempo. Beat sync locks to these grids and corrects
-  drift by up to 0.4 %.
+  without changing the tempo (protected from background analysis overwrites),
+  and any manual jog/scratch correction on a synced deck is held for that sync
+  session instead of being pulled back to a misaligned grid. Beat sync locks
+  to `|grid6` grids via smooth proportional speed tracking (up to ±4 % fine
+  bend within ±0.045 beats, or crossfaded jump past ±2 % of a beat unless held
+  by jog offset).
 - **Recording.** REC writes the master output, after the master level and the
   limiter: the samples that are sent out, as 24-bit WAV at the output's rate,
   in `Music/FLX4 Pocket` (before Android 10, the app's own Music folder). Its

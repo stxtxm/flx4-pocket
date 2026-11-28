@@ -6,11 +6,11 @@
 Both live in `app/build.gradle`:
 
 ```groovy
-versionCode 4
-versionName "0.2.0"
+versionCode 27
+versionName "0.8.5"
 ```
 
-The release tag is `v<versionName>` (for example `v0.2.0`).
+The release tag is `v<versionName>` (for example `v0.8.5`).
 
 ## Signing key
 
@@ -48,8 +48,8 @@ channel for an already installed release build, because the debug key differs.
    ```
 4. Commit, push, then create and push the tag:
    ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.8.5
+   git push origin v0.8.5
    ```
 5. The **Release** workflow:
    - builds the unit tests;
@@ -62,9 +62,9 @@ channel for an already installed release build, because the debug key differs.
 
 ```json
 {
-  "versionCode": 4,
-  "versionName": "0.2.0",
-  "apk": "FLX4-Pocket-0.2.0.apk",
+  "versionCode": 27,
+  "versionName": "0.8.5",
+  "apk": "FLX4-Pocket-0.8.5.apk",
   "sha256": "<hex>",
   "notes": "Release notes shown inside the app"
 }
@@ -80,11 +80,11 @@ Everything happens on the version button in the bar under the waveforms (`Update
 
 | Button shows | Meaning | Tap |
 | --- | --- | --- |
-| `v0.2.0` | Up to date, or not checked yet | Check now |
+| `v0.8.4` | Up to date, or not checked yet | Check now |
 | `CHECKING…` | Reading the latest release | — |
-| `UPDATE 0.2.1` (amber) | A newer `versionCode` is published | Release notes, then **Download** |
+| `UPDATE 0.8.5` (amber) | A newer `versionCode` is published | Release notes, then **Download** |
 | `↓ 42%` | Downloading in the background | — |
-| `INSTALL 0.2.1` (green) | Downloaded and SHA-256 verified | Install |
+| `INSTALL 0.8.5` (green) | Downloaded and SHA-256 verified | Install |
 
 1. The first release is installed manually (browser or `adb install`).
 2. The app checks a few seconds after launch and then every hour. Background

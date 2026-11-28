@@ -14,15 +14,15 @@ Beat FX and a crossfader.
 
 Built for a **Pixel 9a** first, compatible with Android 8.0+ (API 26).
 
-> **Status:** 0.3.0 runs on a Pixel 9a with a DDJ-FLX4. The 0.4.0 to 0.7.0
-> changes (loops, sync, beat grid, latency, recording, upright screen, keys) are
-> covered by JVM tests (DSP, deck logic, the MIDI address table, the real
-> screen under Robolectric) but not yet by a hardware check. See
-> [docs/TESTING.md](docs/TESTING.md) for what must be checked on a device, and
-> [docs/ANDROID-LIMITS.md](docs/ANDROID-LIMITS.md) for what Android itself may
-> refuse (bus power, four-channel USB audio, latency).
+> **Status:** Built and unit-tested across JVM DSP/deck/protocol tests and
+> Robolectric UI tests through 0.8.5, with hardware checks on Pixel 9a +
+> DDJ-FLX4 driving native AAudio low-latency output, Bluetooth/speaker latency
+> tuning, and sub-millisecond techno/house kick sync. Check
+> [docs/TESTING.md](docs/TESTING.md) for device verification steps and
+> [docs/ANDROID-LIMITS.md](docs/ANDROID-LIMITS.md) for Android hardware limits
+> (bus power, 4-channel USB routing, Bluetooth codecs).
 
-## What is in 0.7.0
+## What is in 0.8.5
 
 **Mixing from the phone**
 
@@ -49,17 +49,21 @@ Built for a **Pixel 9a** first, compatible with Android 8.0+ (API 26).
 - CDJ-style CUE (hold to preview), PLAY, SYNC (long press: sync master),
   pitch-bend buttons, tempo fader with ±6 / ±10 / ±16 % / WIDE ranges, TAP.
 - KEY (keylock): the tempo changes, the pitch does not (WSOLA time-stretch).
-- A beat grid that holds for a whole track: the tempo to a few thousandths of
-  a BPM, from the whole track, read in one octave from 70 to 180 BPM (174 is
-  not 87, and 80 stays 80). A wrong octave is one long press away: **Halve /
-  Double the BPM** in the track menu.
-- Beat sync as rekordbox: press SYNC and the deck follows the other deck's
-  tempo and stays locked to its grid — at once, whether it is playing or
-  stopped, at PLAY, and again after a seek, a hot cue or a refined grid. A
-  jog or a scratch bends it while you hold it; the beat comes back when you
-  let go. SYNC is lit on both decks while one follows the other, and SYNC off
-  keeps the tempo. Half and double tempo sync at the same speed (80 against
-  160). Long press SYNC makes that deck the sync master by hand.
+- A multi-band beat grid locked to the kick crest (`|grid6`): dual 2nd-order
+  Butterworth low-pass bands (125 Hz kick sub and 360 Hz beater/punch) separate
+  kicks from offbeat hats, rolling rumbles, pre-shifted claps and thick offbeat
+  basslines, progressive-horizon comb fitting prevents drift over long club
+  tracks, and ~1 ms transient anchoring lands on the rising punch front. Read in
+  one octave from 70 to 180 BPM (174 stays 174, 142 stays 142, 80 stays 80); a
+  wrong octave is one long press away via **Halve / Double the BPM**.
+- Beat sync that locks both tracks cleanly and respects the DJ's hand: press
+  SYNC (playing or paused) to match tempo and beat phase—with dynamic
+  sample-accurate quantized launch on `PLAY` (3 ms immediate kick preservation),
+  and frame-for-frame `AudioSource` PTS alignment. Nudging a synced deck with the
+  jog wheel, scratching, or dragging its waveform calibrates its phase offset
+  without sync pulling it back to a misaligned grid; pressing SYNC again or TAP
+  re-locks to the grid. Half and double tempos sync at the same speed (80
+  against 160); long press SYNC makes that deck the sync master by hand.
 - Loops as rekordbox plays them on the FLX4: IN, OUT, 4 BEAT / EXIT, halve /
   double, beat loops of 1/4 to 32 beats. The length shows on the 4 BEAT / EXIT
   button and on the BEAT LOOP pads. With quantize (Q) the points snap to the
@@ -76,12 +80,15 @@ Built for a **Pixel 9a** first, compatible with Android 8.0+ (API 26).
   loop plays.
 - Instant doubles: LOAD pressed twice puts the other deck's track on this
   deck, at the same place and speed, playing if it plays.
-- Low latency: the output runs at its own rate, which is what gets Android's
-  low-latency path, and on Android 14+ the FLX4's sound card is asked to run
-  at 44.1 kHz, the rate of the music. PLAY, the loop buttons, TAP and FX ON
-  act when the finger lands, and the audio buffer is tuned down to the
-  smallest the output takes without glitches. The status line shows the rate,
-  `fast` when the low-latency path was granted, and the delay.
+- Low latency via native AAudio: on Android 8.1+ (API 27+), `AAudioOutput` /
+  `aaudio_output.cpp` probes `EXCLUSIVE` and `SHARED` MMAP low-latency streams
+  with profile-aware sizing for USB (`DDJ-FLX4`), Bluetooth (`USAGE_GAME` LE
+  Audio / low-latency A2DP), and direct speaker/wired outputs (`AudioTrack`
+  kept as fallback), trimming head buffer dynamically and automatically routing
+  Pixel 9 family USB devices in clean stereo. PLAY, the loop buttons, TAP and
+  FX ON act when the finger lands; MIDI jog/cue dispatch runs on the MIDI
+  thread without waiting on LED/toast UI refreshes, and the status line shows
+  rate, `fast` low-latency status and live measured delay.
 - **REC** records the mix to a 24-bit WAV file in `Music/FLX4 Pocket` (before
   Android 10, the app's own Music folder): the master output sample for
   sample, at the output's rate.
@@ -154,7 +161,7 @@ Built for a **Pixel 9a** first, compatible with Android 8.0+ (API 26).
    [Releases](https://github.com/stxtxm/flx4-pocket/releases/latest).
 2. Either open it on the phone and allow installation from that source, or:
    ```bash
-   adb install -r FLX4-Pocket-0.7.0.apk
+   adb install -r FLX4-Pocket-0.8.5.apk
    ```
 3. Open FLX4 Pocket and add your music in the library: **+ FOLDER** takes a
    folder with its subfolders (add as many as you like), **+ TRACKS** single
@@ -191,7 +198,7 @@ Copy the APK to the Pixel and open it there, or install it from this repository
 with adb:
 
 ```bash
-adb install -r FLX4-Pocket-0.7.0.apk
+adb install -r FLX4-Pocket-0.8.5.apk
 ```
 
 ## Controller workflow
@@ -204,7 +211,7 @@ adb install -r FLX4-Pocket-0.7.0.apk
 | BEAT SYNC / long press | Sync this deck to the other deck's tempo and grid, playing or stopped, or release keeping the tempo / make this deck the master |
 | SHIFT + BEAT SYNC | Cycle the tempo range |
 | Tempo fader | Pitch, 14-bit, across the selected range. Ignored while the deck is synced. Soft takeover: after a sync, a touch change or a reconnection it takes over once it reaches the playing speed; until then an arrow next to the pitch shows which way to move it |
-| Jog top (touch) / side | Scratch / pitch bend |
+| Jog top (touch) / side | Scratch / pitch bend (while synced, holds your manual kick alignment instead of snapping back to the grid) |
 | SHIFT + jog | Fast search |
 | TRIM, EQ, channel fader, crossfader | Mixer |
 | CFX knob / SMART CFX | Filter / resonant filter + echo |
@@ -266,14 +273,16 @@ app/src/main/java/.../
   DeckPanel.kt       touch controls of one deck
   WaveformView.kt    scrolling waveform and track overview
   Controls.kt        knob, fader and meter views
-  AudioEngine.kt     shared-clock mixer, output routing and rate, Beat FX
+  AudioEngine.kt     shared-clock mixer, AAudio/AudioTrack output routing, Beat FX
+  AAudioOutput.kt    JNI wrapper around native AAudio low-latency output
+  ../cpp/aaudio_output.cpp  dlopen("libaaudio.so") real-time SCHED_FIFO audio callback
   Recorder.kt        REC: the master output to 24-bit WAV files
   Deck.kt            transport, sync, loops, cues, scratch, EQ, pad FX
   Fx.kt              echo, reverb, flanger, phaser, trans
-  AudioSource.kt     streaming MediaCodec decoder + PcmRing
+  AudioSource.kt     streaming MediaCodec decoder + PcmRing + TrackBuffer
   PcmDecoder.kt      MediaCodec helpers, offline decode
   Waveform.kt        three-band waveform data, builder, cache file
-  BpmAnalyzer.kt     onset autocorrelation
+  BpmAnalyzer.kt     multi-band onset analysis, comb fitting and kick-crest anchoring
   Library.kt         folder scan, analysis cache, track analyzer
   MusicalKey.kt      track key: chroma, Krumhansl-Kessler estimate, Camelot code
   TrackInfo.kt       tags and audio format of a file, cached

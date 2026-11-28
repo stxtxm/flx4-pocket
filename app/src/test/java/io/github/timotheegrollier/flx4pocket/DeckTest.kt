@@ -764,25 +764,115 @@ class DeckTest {
     }
 
     @Test
-    fun `a nudge on a synced deck is taken back onto the beat`() {
+    fun `a jog nudge on a synced deck stays aligned where the DJ placed it`() {
         val master = master(126.0)
         master.togglePlay()
         deck.togglePlay()
         assertTrue(deck.engageSync(master))
         together(0.5, master)
-        repeat(4) {
-            deck.bend(5) // the DJ pushes the platter: the grid was a little off
+        repeat(6) {
+            deck.bend(5) // the DJ pushes the platter past ALIGN_BEATS to fix a misaligned kick
             together(0.05, master)
         }
+        // Let the jog rim's exponential coast decay cleanly to rest (~0.35 s)
+        together(0.35, master)
+        val settledErr = abs(BeatGrid.phaseError(master.phase(), deck.phase()))
         assertTrue(
-            "the push moves the deck while the hand is on it",
-            abs(BeatGrid.phaseError(master.phase(), deck.phase())) > 0.01
+            "the push moves the deck well past ALIGN_BEATS ($settledErr)",
+            settledErr > 0.025
         )
-        together(0.5, master) // released: as rekordbox, sync takes the beat back
-        assertEquals("the beat is back", 0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
-        together(8.0, master)
-        assertEquals("and stays there", 0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
-        assertEquals(126.0, deck.effectiveBpm(), 1e-6)
+        // Once the jog settles, sync MUST keep the DJ's kick alignment instead of pulling it back
+        together(2.0, master)
+        assertEquals(
+            "sync holds the DJ's jog-corrected offset without snapping back",
+            settledErr,
+            abs(BeatGrid.phaseError(master.phase(), deck.phase())),
+            1e-3
+        )
+        // Tempo tracking still works together with the held offset
+        master.setTempoNormalized(0.4)
+        together(1.0, master)
+        assertEquals(126.0 * 1.04, deck.effectiveBpm(), 0.01)
+        assertEquals(
+            settledErr,
+            abs(BeatGrid.phaseError(master.phase(), deck.phase())),
+            2e-3
+        )
+
+        // Pressing SYNC afresh resets the manual offset and snaps back beat-to-beat
+        assertTrue(deck.engageSync(master))
+        together(0.05, master)
+        assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
+    }
+
+    @Test
+    fun `a scratch drag on a synced deck stays locked where released`() {
+        val master = master(126.0)
+        master.togglePlay()
+        deck.togglePlay()
+        assertTrue(deck.engageSync(master))
+        together(0.5, master)
+
+        deck.scratchBegin()
+        deck.scratchMove(0.018) // 18 ms forward drag to align kick on waveform/platter
+        together(0.05, master)
+        deck.scratchEnd()
+        val expectedOffset = BeatGrid.phaseError(master.phase(), deck.phase())
+        assertTrue(abs(expectedOffset) > 0.03)
+
+        together(1.0, master)
+        assertEquals(
+            "released scratch stays locked with master at the corrected kick position",
+            expectedOffset,
+            BeatGrid.phaseError(master.phase(), deck.phase()),
+            2e-3
+        )
+    }
+
+    @Test
+    fun `paused fine jog adjustment before PLAY launches cleanly at that offset`() {
+        val master = master(120.0, anchor = 0.0)
+        master.togglePlay()
+        deck.seekTo(1.0)
+        assertTrue(deck.engageSync(master))
+        // DJ parks paused synced deck +10 ms onto actual kick crest via jog bend
+        deck.bend(4) // 4 * 2.5 ms = +10 ms
+        assertEquals(1.01, deck.positionSec, 1e-9)
+
+        master.seekTo(0.25)
+        deck.togglePlay()
+        together(0.30, master)
+        assertEquals(
+            "kick stays at +10 ms (+0.02 beat) relative to master beat",
+            0.02,
+            BeatGrid.phaseError(deck.phase(), master.phase()),
+            1e-3
+        )
+    }
+
+    @Test
+    fun `background analysis grid does not overwrite manual TAP`() {
+        deck.tapGrid(126.0)
+        deck.setGrid(120.0, 0.25, 3.0, fromAnalysis = true)
+        assertEquals(126.0, deck.grid.bpm, 1e-9)
+    }
+
+    @Test
+    fun `quantized sync launch adapts dynamically when master changes tempo during wait`() {
+        val master = master(120.0, anchor = 0.0)
+        master.togglePlay()
+        play(0.30, target = master) // phase 0.60, waiting 0.40 beats (~0.20 s)
+
+        deck.seekTo(0.0)
+        assertTrue(deck.engageSync(master))
+        deck.togglePlay()
+        together(0.05, master)
+        assertEquals("still waiting at 0.0", 0.0, deck.positionSec, 1e-9)
+
+        master.setTempoNormalized(0.8) // master speeds up +8% mid-wait
+        together(0.25, master)
+        assertTrue("launched smoothly once master hit beat", deck.positionSec > 0.01)
+        assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
     }
 
     @Test
@@ -991,6 +1081,26 @@ class DeckTest {
         deck.setGrid(120.0, 0.0, 2.0)
         deck.alignGridToKick()
         assertEquals(0.0, deck.grid.anchorSec, 1e-9)
+    }
+
+    @Test
+    fun `an offbeat-bass intro does not flip an accurate whole-track kick grid`() {
+        val pps = 100.0
+        val w = Waveform(pps, (180 * pps).toInt())
+        for (i in w.low.indices) {
+            val sec = i / pps
+            val phase = (sec / 0.5) % 1.0
+            w.low[i] = when {
+                sec < 35.0 -> (if (abs(phase - 0.5) < 0.08) 120 else 10).toByte() // intro offbeat bass only
+                phase < 0.08 -> 210.toByte() // strong drop kick on the beat for 145 seconds
+                else -> 20.toByte()
+            }
+        }
+        w.size = w.low.size
+        deck.waveform = w
+        deck.setGrid(120.0, 0.0, 2.0)
+        deck.alignGridToKick()
+        assertEquals("full-track check ignores intro-only offbeats", 0.0, deck.grid.anchorSec, 1e-9)
     }
 
     @Test
