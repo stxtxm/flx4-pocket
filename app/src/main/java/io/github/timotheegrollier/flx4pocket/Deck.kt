@@ -508,6 +508,74 @@ class Deck(val index: Int) {
     }
 
     /**
+     * An analysis grid can still be a few milliseconds off: that is the kick the DJ nudges by
+     * hand right after SYNC. Cross-correlate the attack of the low band around both playheads and
+     * move this deck's grid by that offset, within a quarter beat. The phase lock then holds the
+     * corrected kick instead of pulling it back to the analyser's rounding.
+     */
+    @Synchronized
+    private fun phaseLockToKick(master: Deck) {
+        val w = waveform ?: return
+        val mw = master.waveform ?: return
+        if (!grid.valid || !master.grid.valid || abs(w.pointsPerSecond - mw.pointsPerSecond) > 1.0) return
+        val pps = w.pointsPerSecond
+        val beat = grid.secondsPerBeat()
+        val len = min(96, (2.0 * beat * pps).toInt()).coerceAtLeast(8)
+        val centerA = (positionSec * pps).toInt()
+        val centerB = (master.positionSec * pps).toInt()
+        val maxShift = max(2, (0.25 * beat * pps).toInt())
+        val scores = DoubleArray(2 * maxShift + 1) { Double.NEGATIVE_INFINITY }
+
+        fun attack(band: ByteArray, at: Int): Int {
+            if (at < 1 || at >= band.size) return -1
+            return max(0, (band[at].toInt() and 0xFF) - (band[at - 1].toInt() and 0xFF))
+        }
+
+        var best = 0
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (s in -maxShift..maxShift) {
+            var sum = 0.0
+            var n = 0
+            for (i in 0 until len) {
+                val a = attack(w.low, centerA - len / 2 + i)
+                val b = attack(mw.low, centerB - len / 2 + i + s)
+                if (a < 0 || b < 0) continue
+                sum += a.toDouble() * b
+                n++
+            }
+            if (n < len / 2) continue
+            scores[s + maxShift] = sum
+            if (sum > bestScore) {
+                bestScore = sum
+                best = s
+            }
+        }
+        if (bestScore <= 0.0) return
+        // A flat correlation (a pad with no clear drum, or a bass line on every step) says
+        // nothing: never move a grid on noise.
+        val finite = scores.filter { it.isFinite() }
+        if (finite.size < 3 || bestScore < finite.sum() / finite.size * 1.5) return
+        var shift = best.toDouble()
+        val at = best + maxShift
+        if (at > 0 && at < scores.size - 1) {
+            val a = scores[at - 1]
+            val b = scores[at]
+            val c = scores[at + 1]
+            val curve = a - 2.0 * b + c
+            if (curve < 0.0 && a.isFinite() && c.isFinite()) {
+                shift += (0.5 * (a - c) / curve).coerceIn(-1.0, 1.0)
+            }
+        }
+        // The deck's kick sits at i, the master's at i + s: a positive s means the master's
+        // drum is later, so the deck must be moved forward by -s points to meet it.
+        val seconds = -shift / pps
+        if (abs(seconds) <= beat * 0.25) {
+            grid = grid.copy(anchorSec = grid.anchorSec + seconds)
+            gridPhaseChecked = grid.anchorSec
+        }
+    }
+
+    /**
      * TAP: the DJ taps the beat, the last tap now. The analysed tempo is far finer than a
      * finger, so when the taps agree with it (or with its half or double) it is kept, and the
      * grid only moves by half a beat if the taps fall between its beats. Otherwise the
@@ -561,6 +629,7 @@ class Deck(val index: Int) {
         // phase lock would faithfully put the follower in the master's countertime.
         alignGridToKick()
         master.alignGridToKick()
+        phaseLockToKick(master)
         syncGrids = Double.NaN // choose the octave again
         followTempo(master)
         syncEnabled = true

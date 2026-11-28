@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+Kick-accurate beat sync: the last milliseconds are taken from the music, not from the grid rounding.
+
+### Added
+
+- **Waveform phase lock:** at SYNC the attack of the low band of both decks is cross-correlated
+  around the playheads. The resulting offset (capped at a quarter beat, and only applied when the
+  correlation has a clear peak) moves the follower's grid, so the kick the DJ hears is the kick the
+  phase lock holds. Corrections that the analyser placed half a beat off are still handled.
+
 ## 0.7.9
 
 Responsiveness and latency without giving up dropout safety.

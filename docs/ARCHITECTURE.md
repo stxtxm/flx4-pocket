@@ -231,6 +231,9 @@ the same reason.
   master's kick as it wraps. Before locking, `alignGridToKick` compares the low
   band of each waveform on the beat and half a beat later: an analysis grid
   that sat on a hat is moved onto the kick instead of locking in countertime.
+  `phaseLockToKick` then cross-correlates the low-band attacks around both
+  playheads and moves the follower's grid by the residual few milliseconds,
+  within a quarter beat, so the kick that is heard is the one that is locked.
   SYNC off folds the factor into the deck's
   own tempo, so nothing jumps, and
   `tempoPosition` is where a fader must sit for that speed: the FLX4 tempo

@@ -1,22 +1,20 @@
-FLX4 Pocket 0.7.9
+FLX4 Pocket 0.8.0
 
-Latence et réactivité, sans toucher à la stabilité audio :
+Beat sync now aligns the kicks you actually hear, not only the beat grids:
 
-- Le bloc de rendu passe de 128 à 64 frames (la capacité du tampon et ses paliers de sécurité
-  restent exactement les mêmes) : un ordre du jog, de PLAY ou de CUE est entendu jusqu'à 1,4 ms plus tôt.
-- Après un underrun, le tampon ne reste plus gonflé jusqu'à la fin du set : il redescend d'un bloc
-  après 30 s sans coupure pendant le jeu, et remonte immédiatement (avec un plancher permanent) si
-  la taille plus petite coupait à nouveau.
-- Le mixeur USB est demandé en float puis, si Android ne donne le chemin `fast` qu'au 16 bits,
-  réouvert en PCM 16 bits plutôt que de perdre ~60 ms dans le mixeur normal.
+- On SYNC, the low-band attacks of both waveforms are cross-correlated around the two playheads.
+  The few milliseconds the analyser missed are added to the grid, so the kick no longer needs a
+  manual nudge after SYNC. A flat or noisy correlation is ignored, and the correction is capped at
+  a quarter beat.
+- Grids placed on a hi-hat by the analyser are still moved a half beat onto the drum, and Q snaps
+  an offbeat loop to whole beats.
+- A settled loop stays phase-locked to the master through its wraps; holding a loop point with the
+  jog still suspends the lock.
 
-Ce que la version 0.7.8 avait déjà apporté :
+Also in 0.7.9 :
 
-- SYNC avec une loop active : le premier kick de la loop tombe sur celui du master et y reste à
-  chaque boucle ; avec Q, une loop hors grille est requantizée.
-- Plus de « contre-temps » : les grilles posées sur un charleston par l'analyse sont décalées d'un
-  demi-beat sur le kick au moment du SYNC.
-- Jogs : relâcher un scratch pose la tête exactement où la main s'arrête, SHIFT + jog cherche par
-  pas de 20 ms, le vinyl mode est forcé à la connexion.
-- Mixer : potards, faders, crossfader et tempo faders sont restaurés à l'ouverture, et la première
-  position envoyée par le FLX4 est adoptée directement.
+- 64-frame render blocks, with the same buffer capacity and dropout margins: control orders reach
+  the audio up to 1.4 ms sooner.
+- The buffer gives back a block after a clean stretch even while playing, and never goes back down
+  to a size that already caused a dropout.
+- Packets are retried in PCM 16-bit when a USB output only grants Android's fast path to 16-bit.

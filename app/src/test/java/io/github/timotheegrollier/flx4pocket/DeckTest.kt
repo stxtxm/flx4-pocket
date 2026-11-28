@@ -852,6 +852,37 @@ class DeckTest {
     }
 
     @Test
+    fun `SYNC moves a few-millisecond grid error onto the master's kick`() {
+        val pps = 150.0
+        val beat = 0.5
+        fun wave(delay: Double): Waveform {
+            val w = Waveform(pps, (20 * pps).toInt())
+            for (i in w.low.indices) {
+                val t = i / pps - delay
+                val phase = (t / beat) % 1.0
+                w.low[i] = (if (phase < 0.02) 200 else 20).toByte()
+            }
+            w.size = w.low.size
+            return w
+        }
+        val master = master(120.0, anchor = 0.0)
+        master.waveform = wave(0.0)
+        deck.waveform = wave(0.02) // the analyser put this grid 20 ms early
+        master.togglePlay()
+        deck.seekTo(1.0)
+        master.seekTo(1.0)
+        deck.togglePlay()
+
+        assertTrue(deck.engageSync(master))
+        assertEquals(
+            "the grid slides onto the kick the DJ would otherwise nudge",
+            0.02, deck.grid.anchorSec, 0.01
+        )
+        together(0.05, master)
+        assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
+    }
+
+    @Test
     fun `SYNC with Q quantizes an offbeat loop onto the grid`() {
         val master = master(126.0, anchor = 0.1)
         deck.quantize = false
