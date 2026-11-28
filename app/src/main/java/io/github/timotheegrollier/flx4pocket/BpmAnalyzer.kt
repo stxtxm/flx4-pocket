@@ -277,7 +277,12 @@ object BpmAnalyzer {
         return refined
     }
 
-    /** Folds the whole stretch onto one beat: the centre of mass of its three busiest frames. */
+    /**
+     * Folds the whole stretch onto one beat and finds the leading attack of the kick:
+     * starting at the busiest beat cluster, step back while the leading edge still carries
+     * significant attack energy so the grid sits on the start of the kick transient rather
+     * than tens of milliseconds inside its sub-bass body.
+     */
     private fun anchor(env: DoubleArray, period: Double): Double {
         val bins = ceil(period).toInt()
         if (bins <= 0) return 0.0
@@ -298,14 +303,28 @@ object BpmAnalyzer {
                 best = bin
             }
         }
+        // Step onto the leading edge within the attack window when energy ramps over multiple bins.
+        var peakBin = best
+        if (weight[(best + bins - 1) % bins] > weight[(best + 1) % bins] * 1.15 &&
+            weight[(best + bins - 1) % bins] >= weight[best] * 0.45
+        ) {
+            peakBin = (best + bins - 1) % bins
+        }
         var mass = 0.0
         var sum = 0.0
-        for (d in -1..1) {
-            val bin = (best + d + bins) % bins
-            // A neighbour across the end of the beat belongs to the next or previous one.
-            val turn = if (best + d < 0) -period else if (best + d >= bins) period else 0.0
+        for (d in -1..0) {
+            val bin = (peakBin + d + bins) % bins
+            val turn = if (peakBin + d < 0) -period else if (peakBin + d >= bins) period else 0.0
             mass += weight[bin]
             sum += moment[bin] + turn * weight[bin]
+        }
+        val trail = (peakBin + 1) % bins
+        val trailWeight = min(weight[trail], weight[peakBin] * 0.5)
+        if (trailWeight > 0.0 && weight[trail] > 0.0) {
+            val turn = if (peakBin + 1 >= bins) period else 0.0
+            val scale = trailWeight / weight[trail]
+            mass += trailWeight
+            sum += (moment[trail] + turn * weight[trail]) * scale
         }
         if (mass <= 0.0) return 0.0
         var a = sum / mass

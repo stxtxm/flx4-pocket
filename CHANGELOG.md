@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.3
+
+- Native AAudio low-latency output (`libaaudio.so` + `SCHED_FIFO` callback) bypassing Java `AudioTrack` ~60 ms USB buffering on Android 8.1+ (including Pixel 9a + DDJ-FLX4), with API 34+ USB `USAGE_MEDIA` mixer attribute probing and zero-regression `AudioTrack` fallback.
+- Rekordbox-accurate Quantize + Beat Sync: paused synced launch waits sample-accurately for the master beat without chopping Beat 1's kick attack, `BpmAnalyzer.anchor()` targets the leading kick transient (`|grid4` re-analysis), live `SYNC` aligns via shortest phase path without double jumps, and FLX4 `SYNC`/`MASTER` buttons dispatch directly on the MIDI thread.
+
 ## 0.8.2
 
 Kick-precise beat sync: the first kick drops exactly on the master's beat, as on rekordbox.

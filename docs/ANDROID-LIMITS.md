@@ -119,23 +119,19 @@ different key under the same application id.
 
 ## 5. Audio quality and timing
 
-- **Latency.** Android gives a stream its low-latency path only when
-  the stream runs at the rate the output is mixed at and uses game attributes
-  without spatial audio; otherwise it goes through the normal mixer, spatializer,
-  and resampler buffers, some 40 to 60 ms later. Left alone, Android mixes a USB output
-  at the highest rate the interface offers, 48 kHz on the FLX4. So from Android 14
-  the app asks for the controller's output to be mixed at 44.1 kHz (the rate of the music),
-  or opens natively at 48 kHz so AudioFlinger never resamples. Interactive game usage
-  and disabling spatialization bypass deep-buffer and virtualizer delays. Expected
-  with the FLX4: `fast` and 15 to 25 ms (previously ~60 ms when resampler or downmixer was active).
-- What remains is outside an app without native code: Android's fast mixer,
-  the USB link and the controller's converter (10 to 18 ms), the app's own two
-  bursts of buffer on USB / 256 frames elsewhere, and 64-frame mixing blocks (it grows by a block after an underrun and gives it back
-  after a calm stretch while playing too, so it settles on the smallest the output takes
-  without glitches, and a single stall does not cost the rest of the set),
-  and a Java thread that
-  cannot get real-time priority (an ADPF hint asks for the clock instead).
-  This is a controller app, not a hard real-time CDJ.
+- **Latency.** Java `AudioTrack` over USB cannot obtain `AUDIO_OUTPUT_FLAG_FAST`
+  on stock AOSP audio policies and previously stayed on the normal ~60 ms
+  `MixerThread` path (`setPreferredMixerAttributes` also rejected `USAGE_GAME`
+  on Android 14+, where Android requires `USAGE_MEDIA`). From 0.8.3, Android 8.1+
+  devices use a native **AAudio** output (`libaaudio.so` via a zero-STL JNI
+  callback in `aaudio_output.cpp`) requesting `PERFORMANCE_MODE_LOW_LATENCY`,
+  probing `EXCLUSIVE` / `SHARED` modes, `USAGE_MEDIA` USB mixer preferences on
+  Android 14+, and stereo directly on Pixel 9 family devices where 4-ch HAL
+  mixing adds delay. Buffers start near two hardware bursts (~8–10 ms) with a
+  real-time `SCHED_FIFO` callback thread and XRun-adaptive growth/shrink.
+  What remains is Android's fast mixer / USB isochronous transport plus the
+  controller's DAC (~10–15 ms hardware floor), with `AudioTrack` kept as an
+  automatic fallback on Android 8.0 (API 26) or if AAudio fails to open.
 - **Bluetooth.** Classic Bluetooth audio (A2DP) adds 150 to 300 ms that no app
   can remove: it is the codec, the radio and the headset's own buffer. The app
   asks for the link's low-latency mode (Android 14+, a fast stream with the

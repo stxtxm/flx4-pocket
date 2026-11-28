@@ -35,4 +35,13 @@ class AudioEngineTest {
         assertFalse(AudioEngine.isBluetoothSink(null))
         assertFalse(AudioEngine.hasFourChannels(null))
     }
+
+    @Test
+    fun `AAudio candidate scoring prefers low latency exclusive and smaller burst`() {
+        val lowLatExcl = AAudioOutput.Metrics(1L, 48000, 2, true, AAudioOutput.PERF_LOW_LATENCY, AAudioOutput.SHARING_EXCLUSIVE, 192, 384, 1920, 5)
+        val lowLatShared = AAudioOutput.Metrics(2L, 48000, 2, true, AAudioOutput.PERF_LOW_LATENCY, AAudioOutput.SHARING_SHARED, 192, 384, 1920, 5)
+        val normalLarge = AAudioOutput.Metrics(3L, 48000, 2, false, AAudioOutput.PERF_NONE, AAudioOutput.SHARING_SHARED, 960, 1920, 3840, 5)
+        assertTrue(lowLatExcl.score() > lowLatShared.score())
+        assertTrue(lowLatShared.score() > normalLarge.score())
+    }
 }

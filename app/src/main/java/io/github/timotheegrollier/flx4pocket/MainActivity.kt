@@ -810,10 +810,11 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     override fun onSync(deck: Int) {
         val d = engine.decks[deck]
         val other = engine.decks[1 - deck]
+        var message: String? = null
         when {
             d.syncEnabled -> d.releaseSync()
-            !d.grid.valid -> toast("This deck has no BPM yet — wait for the analysis or TAP the tempo")
-            !other.grid.valid -> toast("The other deck has no BPM yet")
+            !d.grid.valid -> message = "This deck has no BPM yet — wait for the analysis or TAP the tempo"
+            !other.grid.valid -> message = "The other deck has no BPM yet"
             else -> {
                 // SYNC makes this deck the follower, also when it is the one on air: the other
                 // deck becomes the master. That is how rekordbox arms a pair in either start
@@ -822,16 +823,21 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 // Engage first: in the window before this, the mixer would see a playing deck
                 // that is not synced under a stopped master and hand the role back to it.
                 if (d.engageSync(other)) engine.setMasterDeck(1 - deck)
-                else toast("This deck cannot sync — load a track")
+                else message = "This deck cannot sync — load a track"
             }
         }
-        updateLeds() // the button answers at once, not on the next screen refresh
+        onMain {
+            message?.let(::toast)
+            updateLeds() // the button answers at once, not on the next screen refresh
+        }
     }
 
     override fun onMaster(deck: Int) {
         engine.setMasterDeck(deck)
-        toast("Deck ${DECK_NAMES[deck]} is the sync master")
-        updateLeds()
+        onMain {
+            toast("Deck ${DECK_NAMES[deck]} is the sync master")
+            updateLeds()
+        }
     }
 
     override fun onTap(deck: Int) {
@@ -919,6 +925,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                     fxChannels[1] && !fxChannels[0] -> AudioEngine.FX_DECK_B
                     else -> AudioEngine.FX_MASTER
                 }
+            }
+            Flx4Button.SYNC -> if (down) direct {
+                onSync(deck)
+            }
+            Flx4Button.MASTER -> if (down) direct {
+                onMaster(deck)
             }
             else -> if (down) onMain { onPress(deck, d, button) }
         }

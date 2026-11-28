@@ -14,20 +14,28 @@ import android.os.Build
 import android.os.PerformanceHintManager
 import android.os.Process
 import android.util.Log
+import java.nio.ByteBuffer
+import java.nio.FloatBuffer
+import java.nio.ShortBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /**
- * A sample-clock mixer: both decks are rendered into one AudioTrack, so beat
+ * A sample-clock mixer: both decks are rendered into one output stream, so beat
  * sync never depends on two independent players staying aligned.
+ *
+ * Output backend order:
+ *  - Native AAudio (API 27+, exclusive/shared low-latency callback at SCHED_FIFO priority);
+ *  - Java AudioTrack fallback (API 26 / unit tests).
  *
  * Output layouts:
  *  - stereo: the master bus;
  *  - split cue: master (mono) on the left, headphones (mono) on the right,
  *    for a splitter cable on a stereo output;
  *  - four channels: master on 1-2 and headphones on 3-4, used automatically
- *    when a USB interface such as the DDJ-FLX4 exposes four outputs.
+ *    when a USB interface such as the DDJ-FLX4 exposes four delivered outputs.
  */
 class AudioEngine(context: Context) {
 
@@ -50,6 +58,7 @@ class AudioEngine(context: Context) {
     var fxTarget: Int = FX_MASTER
     @Volatile
     var crossfader: Float = 0.5f
+
     /**
      * Master and headphones each in mono over two channels: left master, right headphones.
      * What the FLX4 takes with its rear Android MONO/STEREO switch on MONO, the way round many
@@ -114,9 +123,31 @@ class AudioEngine(context: Context) {
     private val appContext: Context = context.applicationContext
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private var track: AudioTrack? = null
+    private var aaudio: AAudioOutput? = null
     private var worker: Thread? = null
     private var device: AudioDeviceInfo? = null
     private var plainDefault = false
+
+    // Shared zero-allocation working buffers used strictly by the single active output stream.
+    private val aL = FloatArray(BLOCK)
+    private val aR = FloatArray(BLOCK)
+    private val bL = FloatArray(BLOCK)
+    private val bR = FloatArray(BLOCK)
+    private val cueL = FloatArray(BLOCK)
+    private val cueR = FloatArray(BLOCK)
+    private val mixOutput = FloatArray(BLOCK * 4)
+    private val mixPcm16 = ShortArray(BLOCK * 4)
+    private val recStaging = FloatArray(BLOCK * 2)
+    private var recStagingFrames = 0
+    private var limiter = Limiter(Deck.SAMPLE_RATE)
+    private var meterFall = 0.99f
+    private var lastGainA = 0f
+    private var lastGainB = 0f
+    private val aaudioStats = IntArray(4)
+    private var aaudioStatBlocks = 0L
+    private var cachedDirectBuffer: ByteBuffer? = null
+    private var floatView: FloatBuffer? = null
+    private var shortView: ShortBuffer? = null
 
     @Volatile
     private var running = false
@@ -159,11 +190,7 @@ class AudioEngine(context: Context) {
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         stopRecording()
         stopOutput()
-        device?.let {
-            if (Build.VERSION.SDK_INT >= 34 && isUsbSink(it)) {
-                runCatching { audioManager.clearPreferredMixerAttributes(AUDIO_ATTRS, it) }
-            }
-        }
+        clearUsbPreferences(device)
         decks.forEach { it.close() }
     }
 
@@ -174,7 +201,8 @@ class AudioEngine(context: Context) {
     }
 
     /** A meter reading: up to a new peak at once, else down by [factor]; flushed to 0 before floats get denormal and slow. */
-    private fun fall(peak: Float, shown: Float, factor: Float): Float = max(peak, shown * factor).let { if (it < 1e-6f) 0f else it }
+    private fun fall(peak: Float, shown: Float, factor: Float): Float =
+        max(peak, shown * factor).let { if (it < 1e-6f) 0f else it }
 
     /** Peak level of a deck before its fader (after trim, EQ and filter), for the channel meters. */
     fun level(deck: Int): Float = levels[deck]
@@ -189,13 +217,18 @@ class AudioEngine(context: Context) {
     fun selectOutput(target: AudioDeviceInfo?) {
         val prevDevice = device
         stopOutput()
-        if (prevDevice != null && prevDevice != target && Build.VERSION.SDK_INT >= 34 && isUsbSink(prevDevice)) {
-            runCatching { audioManager.clearPreferredMixerAttributes(AUDIO_ATTRS, prevDevice) }
+        if (prevDevice != null && prevDevice != target) {
+            clearUsbPreferences(prevDevice)
         }
         // On Pixel 9 family or devices where USB only delivers stereo, 4-channel output drops
         // channels 3-4 and forces software downmixing (~60 ms penalty). Use stereo directly.
         val quad = target != null && hasFourChannels(target) && !splitCue && !isPixel9Family()
         try {
+            if (AAudioOutput.isSupported && tryStartAAudio(if (quad) 4 else 2, target)) {
+                return
+            }
+
+            // Java AudioTrack fallback (API 26, unit tests, or if native AAudio refused all configs).
             var out = try {
                 openTrack(if (quad) 4 else 2, target)
             } catch (e: Exception) {
@@ -204,25 +237,20 @@ class AudioEngine(context: Context) {
                 openTrack(2, target)
             }
             if (out.channelCount == 4 && out.performanceMode != AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) {
-                // If 4 channels missed the fast path, try stereo: on USB or outputs that mix in stereo,
-                // channels 3-4 never reach the controller, so stereo avoids downmixing and is ~40-60 ms sooner.
                 val stereo = runCatching { openTrack(2, target) }.getOrNull()
-                if (stereo != null && (stereo.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY || isUsbSink(target))) {
-                    Log.i(TAG, "4 channels missed the fast path: using stereo for lower latency")
+                if (stereo != null && stereo.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) {
+                    Log.i(TAG, "4 channels missed the fast path, stereo got it: using stereo")
                     out.release()
                     out = stereo
                 } else {
                     stereo?.release()
                 }
             }
-            // "Phone default" on a Bluetooth headset or speaker: chosen outright, for its low-latency request
-            // (see AUDIO_ATTRS), and so that it dropping out pauses the decks instead of moving the set to the speaker.
             val routed = if (target == null) out.routedDevice else null
             if (routed != null && isBluetoothSink(routed) && !plainDefault) {
                 out.release()
                 selectOutput(routed)
                 if (error != null) {
-                    // The headset refused the stream opened for it: back to plain default routing, which played.
                     plainDefault = true
                     try { selectOutput(null) } finally { plainDefault = false }
                 }
@@ -232,22 +260,15 @@ class AudioEngine(context: Context) {
             track = out
             outputChannels = out.channelCount
             outputName = target?.productName?.toString()
-            lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY ||
-                (target != null && isUsbSink(target))
-            if (out.sampleRate != sampleRate) {
-                sampleRate = out.sampleRate
-                decks.forEach { it.setOutputRate(sampleRate) }
-                beatFx.sampleRate = sampleRate
-                // A WAV file has one rate: what was recorded is kept, and the screen says why it ended.
-                recorder?.stop("the output changed to $sampleRate Hz")
-            }
+            lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+            applySampleRate(out.sampleRate)
+            resetMixState(out.sampleRate)
             error = null
             running = true
             worker = Thread({
                 try {
                     mixLoop(out)
                 } catch (e: Throwable) {
-                    // A fault in the mixer must stop the sound, not the app: the screen says so and AUDIO restarts it.
                     Log.e(TAG, "Mixer stopped", e)
                     if (running) error = "Audio engine stopped (${e.javaClass.simpleName}): choose the output again in AUDIO"
                 }
@@ -258,53 +279,201 @@ class AudioEngine(context: Context) {
         }
     }
 
+    private fun tryStartAAudio(wantedChannels: Int, target: AudioDeviceInfo?): Boolean {
+        val usbDevice = target?.takeIf { isUsbSink(it) }
+        if (usbDevice != null) {
+            // Reset any prior preferred mixer override before probing raw low-latency paths.
+            clearUsbPreferences(usbDevice)
+        }
+        val sink = AAudioOutput(::renderAAudioChunk, ::onAAudioDisconnect)
+        val devId = target?.id ?: 0
+
+        var best: AAudioOutput.Metrics? = null
+        fun consider(ch: Int, rate: Int, isFloat: Boolean, sharing: Int, usage: Int): Boolean {
+            val cand = sink.openCandidate(devId, ch, rate, isFloat, sharing, usage) ?: return false
+            if (best == null || cand.score() > best!!.score()) {
+                best?.let(sink::closeCandidate)
+                best = cand
+            } else {
+                sink.closeCandidate(cand)
+            }
+            // Stop probing immediately once an exclusive low-latency stream <= 10.5 ms burst is secured.
+            return best!!.lowLatency && best!!.exclusive && best!!.burstMs <= 10.5
+        }
+
+        val nativeRate = if (target != null) {
+            target.sampleRates.filter { it in RATES }.maxOrNull()
+        } else {
+            audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()?.takeIf { it in RATES }
+        } ?: RATES[0]
+
+        val channelPlans = if (wantedChannels == 4) intArrayOf(4, 2) else intArrayOf(wantedChannels)
+        for (ch in channelPlans) {
+            var optimal = false
+            if (usbDevice != null) {
+                optimal = consider(ch, 0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                    consider(ch, 0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                    consider(ch, nativeRate, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_MEDIA) ||
+                    consider(ch, nativeRate, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                    consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                    consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
+
+                // On Android 14+, if USB missed LOW_LATENCY, try matching explicit USB mixer attributes
+                // with USAGE_MEDIA (including 44.1 kHz / BIT_PERFECT where hardware exposes it).
+                if (!optimal && !(best?.lowLatency == true) && Build.VERSION.SDK_INT >= 34) {
+                    probeUsbPreferredMixer(usbDevice, ch, ::consider) { best }
+                }
+            } else {
+                optimal = consider(ch, nativeRate, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                    consider(ch, nativeRate, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                    consider(ch, nativeRate, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                    consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME)
+            }
+            if (optimal || (ch == 4 && best?.lowLatency == true)) break
+        }
+
+        val chosen = best ?: return false
+
+        // "Phone default" that routed to Bluetooth: re-select that device explicitly so disconnects pause.
+        if (target == null && chosen.deviceId != 0 && !plainDefault) {
+            val routed = outputs().firstOrNull { it.id == chosen.deviceId }
+            if (routed != null && isBluetoothSink(routed)) {
+                sink.closeCandidate(chosen)
+                selectOutput(routed)
+                if (error != null) {
+                    plainDefault = true
+                    try { selectOutput(null) } finally { plainDefault = false }
+                }
+                return true
+            }
+        }
+
+        device = target
+        aaudio = sink
+        outputChannels = chosen.channels
+        outputName = target?.productName?.toString()
+        lowLatency = chosen.lowLatency
+        applySampleRate(chosen.sampleRate)
+        resetMixState(chosen.sampleRate)
+        error = null
+        running = true
+        if (!sink.start(chosen)) {
+            aaudio = null
+            running = false
+            return false
+        }
+        Log.i(
+            TAG,
+            "AAudio active: ${chosen.sampleRate} Hz, ${chosen.channels} ch, float=${chosen.isFloat}, " +
+                "lowLatency=${chosen.lowLatency}, exclusive=${chosen.exclusive}, " +
+                "burst=${chosen.framesPerBurst}, buf=${chosen.bufferFrames}/${chosen.capacityFrames}"
+        )
+        return true
+    }
+
+    @TargetApi(34)
+    private fun probeUsbPreferredMixer(
+        target: AudioDeviceInfo,
+        channels: Int,
+        consider: (ch: Int, rate: Int, isFloat: Boolean, sharing: Int, usage: Int) -> Boolean,
+        currentBest: () -> AAudioOutput.Metrics?
+    ) {
+        if (Build.VERSION.SDK_INT < 34) return
+        val supported = runCatching { audioManager.getSupportedMixerAttributes(target) }.getOrNull().orEmpty()
+            .filter { it.format.channelCount == channels && it.format.sampleRate in RATES }
+            .sortedWith(
+                compareByDescending<AudioMixerAttributes> {
+                    it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_DEFAULT
+                }.thenByDescending { it.format.sampleRate == Deck.SAMPLE_RATE }
+                    .thenByDescending { MIXER_ENCODINGS.indexOf(it.format.encoding) }
+            )
+        for (attr in supported) {
+            // Note: Android's setPreferredMixerAttributes only permits USAGE_MEDIA.
+            val applied = runCatching { audioManager.setPreferredMixerAttributes(MEDIA_ATTRS, target, attr) }
+                .getOrDefault(false)
+            if (!applied) continue
+            val prev = currentBest()
+            val isFloat = attr.format.encoding == AudioFormat.ENCODING_PCM_FLOAT
+            val optimal = consider(channels, attr.format.sampleRate, isFloat, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_MEDIA) ||
+                consider(channels, attr.format.sampleRate, isFloat, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
+            val now = currentBest()
+            if (optimal || (now !== prev && now?.lowLatency == true)) return
+            if (now === prev) clearUsbPreferences(target)
+        }
+    }
+
+    private fun onAAudioDisconnect() {
+        if (!running) return
+        val dev = device
+        Thread {
+            try {
+                Thread.sleep(40)
+            } catch (_: InterruptedException) {
+            }
+            if (!running) return@Thread
+            val active = if (dev != null && outputs().any { it.id == dev.id }) dev else null
+            selectOutput(active)
+        }.apply {
+            name = "flx4-reopen"
+            start()
+        }
+    }
+
+    private fun applySampleRate(newRate: Int) {
+        if (newRate != sampleRate) {
+            sampleRate = newRate
+            decks.forEach { it.setOutputRate(sampleRate) }
+            beatFx.sampleRate = sampleRate
+            recorder?.stop("the output changed to $sampleRate Hz")
+        }
+    }
+
+    private fun resetMixState(rate: Int) {
+        limiter = Limiter(rate)
+        meterFall = Math.pow(10.0, -METER_FALL_DB * BLOCK / rate / 20.0).toFloat()
+        lastGainA = 0f
+        lastGainB = 0f
+        recStagingFrames = 0
+        aaudioStatBlocks = 0L
+        dropouts = 0
+        latencyMs = 0
+    }
+
+    private fun clearUsbPreferences(target: AudioDeviceInfo?) {
+        if (target != null && Build.VERSION.SDK_INT >= 34 && isUsbSink(target)) {
+            runCatching { audioManager.clearPreferredMixerAttributes(MEDIA_ATTRS, target) }
+        }
+    }
+
     /**
-     * Opens and starts the stream at the output's own rate: Android only gives its low-latency
-     * path (some 40-60 ms less) to a stream it does not have to resample or downmix.
-     *
-     * On USB:
-     * - From Android 14, asks the USB mixer to run at the music rate (44.1 kHz) and keeps it.
-     * - If not available, matches the USB output's native rate (48 kHz).
-     * In both cases, AudioFlinger resampler overhead (~30 ms) is completely avoided.
-     *
-     * On non-USB (speaker/headphones/Bluetooth):
-     * - Android's fast mixer is tried with the output's native rate, float first then 16-bit.
+     * Opens and starts a Java [AudioTrack] fallback stream. On Android 14+ USB,
+     * preferred mixer attributes are applied using [MEDIA_ATTRS] (`USAGE_MEDIA`,
+     * the only usage Android accepts for preferred USB mixer configuration).
      */
     private fun openTrack(channels: Int, target: AudioDeviceInfo?): AudioTrack {
         var failure: Exception? = null
-
-        // 1. USB sink:
         if (target != null && isUsbSink(target)) {
-            // From Android 14, ask the USB mixer for the music rate (44.1 kHz) so tracks
-            // reach the controller bit-exact without software resampling.
             if (Build.VERSION.SDK_INT >= 34) {
                 for (encoding in ENCODINGS) {
                     if (mixAtMusicRate(target, channels, encoding)) {
                         try {
-                            val out = buildTrack(channels, target, Deck.SAMPLE_RATE, encoding)
+                            val out = buildTrack(channels, target, Deck.SAMPLE_RATE, encoding, MEDIA_ATTRS)
                             out.play()
-                            Log.i(TAG, "USB opened at music rate ${Deck.SAMPLE_RATE} Hz, encoding $encoding, $channels ch")
                             return out
                         } catch (e: Exception) {
                             failure = e
-                            Log.w(TAG, "Could not open USB track at music rate", e)
-                            runCatching { audioManager.clearPreferredMixerAttributes(AUDIO_ATTRS, target) }
+                            clearUsbPreferences(target)
                         }
                     }
                 }
             }
-
-            // Fallback: match the USB output's native rate (almost always 48 kHz).
-            // Crucial: matching the hardware mixer rate prevents Android from inserting
-            // a resampler buffer, reducing latency by 30-40 ms.
             val nativeRate = target.sampleRates.filter { it in RATES }.maxOrNull()
                 ?: audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()?.takeIf { it in RATES }
-                ?: RATES[0] // 48000
+                ?: RATES[0]
             for (encoding in listOf(AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_FLOAT)) {
                 try {
-                    val out = buildTrack(channels, target, nativeRate, encoding)
+                    val out = buildTrack(channels, target, nativeRate, encoding, AUDIO_ATTRS)
                     out.play()
-                    Log.i(TAG, "USB opened at native rate $nativeRate Hz, encoding $encoding, $channels ch")
                     return out
                 } catch (e: Exception) {
                     failure = e
@@ -313,7 +482,6 @@ class AudioEngine(context: Context) {
             throw failure ?: IllegalStateException("Could not open USB audio output")
         }
 
-        // 2. Non-USB sink (phone speaker, wired headphones, Bluetooth):
         val nativeRate = if (target != null) {
             target.sampleRates.filter { it in RATES }.maxOrNull()
         } else {
@@ -325,7 +493,7 @@ class AudioEngine(context: Context) {
         for (encoding in ENCODINGS) {
             for (rate in rates) {
                 val out = try {
-                    buildTrack(channels, target, rate, encoding)
+                    buildTrack(channels, target, rate, encoding, AUDIO_ATTRS)
                 } catch (e: Exception) {
                     failure = e
                     continue
@@ -347,11 +515,7 @@ class AudioEngine(context: Context) {
         return kept ?: throw failure ?: IllegalStateException("no output")
     }
 
-    /**
-     * Left alone, Android mixes a USB output at 48 kHz when the interface offers it (the FLX4
-     * does) and resamples the music into it. From Android 14 an app may ask for that mixer to
-     * run at the rate of the music instead: 44.1 kHz tracks then reach the output untouched.
-     */
+    @TargetApi(34)
     private fun mixAtMusicRate(target: AudioDeviceInfo, channels: Int, encoding: Int): Boolean {
         if (Build.VERSION.SDK_INT < 34 || !isUsbSink(target)) return false
         return try {
@@ -360,35 +524,35 @@ class AudioEngine(context: Context) {
                     it.format.sampleRate == Deck.SAMPLE_RATE && it.format.channelCount == channels &&
                     it.format.encoding == encoding
             }.maxByOrNull { MIXER_ENCODINGS.indexOf(it.format.encoding) } ?: return false
-            audioManager.setPreferredMixerAttributes(AUDIO_ATTRS, target, mixer)
+            audioManager.setPreferredMixerAttributes(MEDIA_ATTRS, target, mixer)
         } catch (e: Exception) {
             Log.w(TAG, "Cannot choose the mixer rate", e)
             false
         }
     }
 
-    private fun buildTrack(channels: Int, target: AudioDeviceInfo?, rate: Int, encoding: Int): AudioTrack {
+    private fun buildTrack(
+        channels: Int,
+        target: AudioDeviceInfo?,
+        rate: Int,
+        encoding: Int,
+        attrs: AudioAttributes
+    ): AudioTrack {
         val bytes = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
         val format = AudioFormat.Builder()
             .setEncoding(encoding)
             .setSampleRate(rate)
             .apply {
-                // An index mask addresses the interface's outputs 1-4 directly,
-                // without the surround-sound meaning of a position mask.
                 if (channels == 4) setChannelIndexMask(0xF)
                 else setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             }
             .build()
-        // The minimum is a recommendation for a glitch-free stream, not a floor: a streaming
-        // track may run on the one block the mixer writes at a time. The capacity leaves room
-        // to grow after an underrun. (It was multiplied by the channel count twice, so a
-        // four-channel output started on a buffer several times the minimum.)
         val channelMask = if (channels == 4) AudioFormat.CHANNEL_OUT_QUAD else AudioFormat.CHANNEL_OUT_STEREO
         val minFrames = AudioTrack.getMinBufferSize(rate, channelMask, encoding)
             .takeIf { it > 0 }?.div(bytes * channels) ?: startFrames(rate, target)
         val capacityFrames = max(minFrames, BLOCK * MAX_BUFFER_BLOCKS)
         val out = AudioTrack.Builder()
-            .setAudioAttributes(AUDIO_ATTRS)
+            .setAudioAttributes(attrs)
             .setAudioFormat(format)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(capacityFrames * bytes * channels)
@@ -398,19 +562,24 @@ class AudioEngine(context: Context) {
             out.release()
             throw IllegalStateException("${target.productName} refused the stream")
         }
-        // Before play(), never after: a resize can be refused on a running track, which used
-        // to leave its whole (large) capacity in the path and made the mix sound far too late.
         val wanted = startFrames(rate, target)
+        if (Build.VERSION.SDK_INT >= 31) {
+            runCatching { out.setStartThresholdInFrames(wanted.coerceAtLeast(BLOCK)) }
+        }
         val tuned = out.setBufferSizeInFrames(wanted)
         Log.i(
             TAG,
-            "Stream $rate Hz, $channels ch: ${if (tuned > 0) tuned else out.bufferSizeInFrames} of $capacityFrames frames"
+            "AudioTrack $rate Hz, $channels ch: ${if (tuned > 0) tuned else out.bufferSizeInFrames} of $capacityFrames frames"
         )
         return out
     }
 
     private fun stopOutput() {
         running = false
+        aaudio?.let { sink ->
+            aaudio = null
+            sink.close()
+        }
         worker?.let {
             try {
                 it.join(1000)
@@ -423,46 +592,175 @@ class AudioEngine(context: Context) {
         track = null
     }
 
+    /** Callback entry from native AAudio (runs on C++ SCHED_FIFO real-time thread). */
+    private fun renderAAudioChunk(frames: Int, channels: Int, isFloat: Boolean, buffer: ByteBuffer) {
+        if (cachedDirectBuffer !== buffer) {
+            cachedDirectBuffer = buffer
+            floatView = buffer.asFloatBuffer()
+            shortView = buffer.asShortBuffer()
+        }
+        val split = splitCue && channels == 2
+        if (isFloat) floatView!!.position(0) else shortView!!.position(0)
+
+        var done = 0
+        while (done < frames) {
+            val chunk = min(BLOCK, frames - done)
+            mixOneBlock(chunk, channels, split)
+            val count = chunk * channels
+            if (isFloat) {
+                floatView!!.put(mixOutput, 0, count)
+            } else {
+                for (i in 0 until count) {
+                    mixPcm16[i] = (mixOutput[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                }
+                shortView!!.put(mixPcm16, 0, count)
+            }
+            done += chunk
+        }
+
+        if ((++aaudioStatBlocks and 31L) == 0L) {
+            val sink = aaudio ?: return
+            if (sink.pollStats(decks[0].playing || decks[1].playing, aaudioStats)) {
+                dropouts = aaudioStats[1]
+                val ms = aaudioStats[2]
+                if (ms > 0) latencyMs = ms
+                lowLatency = (sink.metrics?.lowLatency == true) || (latencyMs in 1..25)
+            }
+        }
+    }
+
+    private fun mixOneBlock(frames: Int, channels: Int, split: Boolean) {
+        val deckA = decks[0]
+        val deckB = decks[1]
+        if (!decks[masterDeckIndex].playing && decks[1 - masterDeckIndex].playing &&
+            !decks[1 - masterDeckIndex].syncEnabled
+        ) setMasterDeck(1 - masterDeckIndex)
+
+        if (masterDeckIndex == 0) {
+            deckB.render(frames, bL, bR, if (deckB.syncEnabled) deckA else null)
+            deckA.render(frames, aL, aR, null)
+        } else {
+            deckA.render(frames, aL, aR, if (deckA.syncEnabled) deckB else null)
+            deckB.render(frames, bL, bR, null)
+        }
+
+        val cross = crossfader
+        val gainA = MixerMath.faderGain(deckA.volume) * MixerMath.crossGain(cross, 0)
+        val gainB = MixerMath.faderGain(deckB.volume) * MixerMath.crossGain(cross, 1)
+        val stepA = (gainA - lastGainA) / frames
+        val stepB = (gainB - lastGainB) / frames
+        val needCue = channels >= 4 || split
+        val pflA = if (deckA.cueEnabled) 1f else 0f
+        val pflB = if (deckB.cueEnabled) 1f else 0f
+        var peakA = 0f
+        var peakB = 0f
+        for (i in 0 until frames) {
+            if (needCue) {
+                cueL[i] = aL[i] * pflA + bL[i] * pflB
+                cueR[i] = aR[i] * pflA + bR[i] * pflB
+            }
+            peakA = max(peakA, max(abs(aL[i]), abs(aR[i])))
+            peakB = max(peakB, max(abs(bL[i]), abs(bR[i])))
+            val gA = lastGainA + stepA * (i + 1)
+            val gB = lastGainB + stepB * (i + 1)
+            aL[i] *= gA
+            aR[i] *= gA
+            bL[i] *= gB
+            bR[i] *= gB
+        }
+        lastGainA = gainA
+        lastGainB = gainB
+        levels[0] = fall(peakA, levels[0], meterFall)
+        levels[1] = fall(peakB, levels[1], meterFall)
+
+        val target = fxTarget
+        if (target == FX_DECK_A) beatFx.process(aL, aR, frames, deckA.effectiveBpm(), deckA.beatPosition())
+        if (target == FX_DECK_B) beatFx.process(bL, bR, frames, deckB.effectiveBpm(), deckB.beatPosition())
+        for (i in 0 until frames) {
+            aL[i] += bL[i]
+            aR[i] += bR[i]
+        }
+        if (target == FX_MASTER) {
+            val master = decks[masterDeckIndex]
+            beatFx.process(aL, aR, frames, master.effectiveBpm(), master.beatPosition())
+        }
+
+        val master = masterGain.coerceIn(0f, 1f)
+        val phones = headphoneGain.coerceIn(0f, 1f)
+        val mix = headphoneMix.coerceIn(0f, 1f)
+        val masterToCue = if (masterCue) 1f else 0f
+        var peakL = 0f
+        var peakR = 0f
+        val activeRecorder = recorder
+        val directTape = if (activeRecorder != null && frames == BLOCK && recStagingFrames == 0) {
+            activeRecorder.take()
+        } else {
+            null
+        }
+        for (i in 0 until frames) {
+            val l = aL[i] * master
+            val r = aR[i] * master
+            val g = limiter.gainFor(max(abs(l), abs(r)))
+            val left = l * g
+            val right = r * g
+            peakL = max(peakL, abs(l))
+            peakR = max(peakR, abs(r))
+            if (directTape != null) {
+                directTape[i * 2] = left
+                directTape[i * 2 + 1] = right
+            } else if (activeRecorder != null) {
+                recStaging[recStagingFrames * 2] = left
+                recStaging[recStagingFrames * 2 + 1] = right
+                recStagingFrames++
+                if (recStagingFrames == BLOCK) {
+                    activeRecorder.take()?.let { block ->
+                        System.arraycopy(recStaging, 0, block, 0, BLOCK * 2)
+                        activeRecorder.put(block)
+                    }
+                    recStagingFrames = 0
+                }
+            }
+            val o = i * channels
+            if (channels == 2 && !split) {
+                mixOutput[o] = left
+                mixOutput[o + 1] = right
+                continue
+            }
+            val phonesL = ((cueL[i] + aL[i] * masterToCue) * (1f - mix) + aL[i] * mix) * phones
+            val phonesR = ((cueR[i] + aR[i] * masterToCue) * (1f - mix) + aR[i] * mix) * phones
+            if (split) {
+                mixOutput[o] = (left + right) * 0.5f
+                mixOutput[o + 1] = MixerMath.softClip((phonesL + phonesR) * 0.5f)
+            } else {
+                mixOutput[o] = left
+                mixOutput[o + 1] = right
+                mixOutput[o + 2] = MixerMath.softClip(phonesL)
+                mixOutput[o + 3] = MixerMath.softClip(phonesR)
+            }
+        }
+        meterL = fall(peakL, meterL, meterFall)
+        meterR = fall(peakR, meterR, meterFall)
+        if (directTape != null) activeRecorder?.put(directTape)
+    }
+
     private fun mixLoop(out: AudioTrack) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val channels = out.channelCount
-        val aL = FloatArray(BLOCK)
-        val aR = FloatArray(BLOCK)
-        val bL = FloatArray(BLOCK)
-        val bR = FloatArray(BLOCK)
-        val cueL = FloatArray(BLOCK)
-        val cueR = FloatArray(BLOCK)
-        val output = FloatArray(BLOCK * channels)
-        // A device that only grants its fast mixer to 16-bit uses an all-int path: convert once
-        // per block, after the limiter, instead of letting Android resample a float stream.
-        val pcm16 = if (out.audioFormat == AudioFormat.ENCODING_PCM_16BIT) ShortArray(BLOCK * channels) else null
+        val isPcm16 = out.audioFormat == AudioFormat.ENCODING_PCM_16BIT
+        val rate = out.sampleRate
         val deckA = decks[0]
         val deckB = decks[1]
-        val rate = out.sampleRate
-        val limiter = Limiter(rate)
-        // Meters jump to a peak at once and fall back at METER_FALL_DB dB a second.
-        val meterFall = Math.pow(10.0, -METER_FALL_DB * BLOCK / rate / 20.0).toFloat()
-        var lastGainA = 0f
-        var lastGainB = 0f
 
-        // Latency tuning (as in Oboe): play on one burst of buffer and add a block after each
-        // underrun, so the mix plays as soon after a move as this output allows. The stream was
-        // already tuned before play(); setting it again here covers an output that reset it when
-        // the track started. Growth stops at MAX_BUFFER_BLOCKS: a bad stretch must not turn the
-        // mixer into a delayed echo for the rest of the set.
         var bufferFrames = out.setBufferSizeInFrames(startFrames(rate, device)).takeIf { it > 0 }
             ?: out.bufferSizeInFrames
         val maxBufferFrames = minOf(out.bufferCapacityInFrames, BLOCK * MAX_BUFFER_BLOCKS)
         Log.i(
             TAG,
-            "Output $rate Hz, $channels ch, low latency $lowLatency, buffer $bufferFrames of $maxBufferFrames frames"
+            "AudioTrack loop $rate Hz, $channels ch, lowLatency $lowLatency, buf $bufferFrames/$maxBufferFrames"
         )
         var underruns = out.underrunCount
         val underrunsAtStart = underruns
         dropouts = 0
-        // The buffer steps back down after a quiet stretch: one stall (the first PLAY, before the JIT has
-        // compiled the mixer) must not cost the rest of the set. A size that underruns again once reached by
-        // stepping down is too small on this phone, and the buffer stays above it from then on.
         var floorFrames = bufferFrames
         var shrunk = false
         var calm = 0
@@ -475,119 +773,17 @@ class AudioEngine(context: Context) {
 
         while (running) {
             val began = System.nanoTime()
-            // As in rekordbox, a master deck that stops hands the role to the one still playing: the
-            // deck on air never follows a track being loaded, cued or started under it. A deck the DJ
-            // has synced is the exception: it follows the master the DJ picked, playing or not, so
-            // starting it before the master does not break the pair.
-            if (!decks[masterDeckIndex].playing && decks[1 - masterDeckIndex].playing &&
-                !decks[1 - masterDeckIndex].syncEnabled
-            ) setMasterDeck(1 - masterDeckIndex)
-            // The follower renders first, while the master still stands where this block starts.
-            if (masterDeckIndex == 0) {
-                deckB.render(BLOCK, bL, bR, if (deckB.syncEnabled) deckA else null)
-                deckA.render(BLOCK, aL, aR, null)
-            } else {
-                deckA.render(BLOCK, aL, aR, if (deckA.syncEnabled) deckB else null)
-                deckB.render(BLOCK, bL, bR, null)
-            }
-
-            val cross = crossfader
-            val gainA = MixerMath.faderGain(deckA.volume) * MixerMath.crossGain(cross, 0)
-            val gainB = MixerMath.faderGain(deckB.volume) * MixerMath.crossGain(cross, 1)
-            // Faders glide across the block: a gain stepping every 5.8 ms buzzes and clicks on cuts.
-            val stepA = (gainA - lastGainA) / BLOCK
-            val stepB = (gainB - lastGainB) / BLOCK
-            // The cue bus is tapped before the faders, like the FLX4's own: a deck closed on the
-            // crossfader still shows, and cues, its level. Compute it only if a headphones bus exists.
-            val split = splitCue && channels == 2
-            val needCue = channels == 4 || split
-            val pflA = if (deckA.cueEnabled) 1f else 0f
-            val pflB = if (deckB.cueEnabled) 1f else 0f
-            var peakA = 0f
-            var peakB = 0f
-            for (i in 0 until BLOCK) {
-                if (needCue) {
-                    cueL[i] = aL[i] * pflA + bL[i] * pflB
-                    cueR[i] = aR[i] * pflA + bR[i] * pflB
-                }
-                peakA = max(peakA, max(abs(aL[i]), abs(aR[i])))
-                peakB = max(peakB, max(abs(bL[i]), abs(bR[i])))
-                val gA = lastGainA + stepA * (i + 1)
-                val gB = lastGainB + stepB * (i + 1)
-                aL[i] *= gA
-                aR[i] *= gA
-                bL[i] *= gB
-                bR[i] *= gB
-            }
-            lastGainA = gainA
-            lastGainB = gainB
-            levels[0] = fall(peakA, levels[0], meterFall)
-            levels[1] = fall(peakB, levels[1], meterFall)
-
-            // Beat FX sit after the faders so an echo keeps ringing when a fader closes.
-            val target = fxTarget
-            if (target == FX_DECK_A) beatFx.process(aL, aR, BLOCK, deckA.effectiveBpm(), deckA.beatPosition())
-            if (target == FX_DECK_B) beatFx.process(bL, bR, BLOCK, deckB.effectiveBpm(), deckB.beatPosition())
-            for (i in 0 until BLOCK) {
-                aL[i] += bL[i]
-                aR[i] += bR[i]
-            }
-            if (target == FX_MASTER) {
-                val master = decks[masterDeckIndex]
-                beatFx.process(aL, aR, BLOCK, master.effectiveBpm(), master.beatPosition())
-            }
-
-            val master = masterGain.coerceIn(0f, 1f)
-            val phones = headphoneGain.coerceIn(0f, 1f)
-            val mix = headphoneMix.coerceIn(0f, 1f)
-            val masterToCue = if (masterCue) 1f else 0f
-            var peakL = 0f
-            var peakR = 0f
-            val tape = recorder?.take()
-            for (i in 0 until BLOCK) {
-                val l = aL[i] * master
-                val r = aR[i] * master
-                val g = limiter.gainFor(max(abs(l), abs(r)))
-                val left = l * g
-                val right = r * g
-                // Read before the limiter, so red shows that it is at work: the master is too hot.
-                peakL = max(peakL, abs(l))
-                peakR = max(peakR, abs(r))
-                if (tape != null) {
-                    tape[i * 2] = left
-                    tape[i * 2 + 1] = right
-                }
-                val o = i * channels
-                if (channels == 2 && !split) {
-                    output[o] = left
-                    output[o + 1] = right
-                    continue
-                }
-                val phonesL = ((cueL[i] + aL[i] * masterToCue) * (1f - mix) + aL[i] * mix) * phones
-                val phonesR = ((cueR[i] + aR[i] * masterToCue) * (1f - mix) + aR[i] * mix) * phones
-                if (split) {
-                    output[o] = (left + right) * 0.5f
-                    output[o + 1] = MixerMath.softClip((phonesL + phonesR) * 0.5f)
-                } else {
-                    output[o] = left
-                    output[o + 1] = right
-                    output[o + 2] = MixerMath.softClip(phonesL)
-                    output[o + 3] = MixerMath.softClip(phonesR)
-                }
-            }
-            meterL = fall(peakL, meterL, meterFall)
-            meterR = fall(peakR, meterR, meterFall)
-            if (tape != null) recorder?.put(tape)
-
-            hint?.report(System.nanoTime() - began) // the mixing only: the write mostly waits
+            mixOneBlock(BLOCK, channels, splitCue && channels == 2)
+            hint?.report(System.nanoTime() - began)
+            val samples = BLOCK * channels
             val written = try {
-                if (pcm16 != null) {
-                    for (i in output.indices) {
-                        pcm16[i] = (output[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                if (isPcm16) {
+                    for (i in 0 until samples) {
+                        mixPcm16[i] = (mixOutput[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                     }
-                    out.write(pcm16, 0, pcm16.size, AudioTrack.WRITE_BLOCKING)
+                    out.write(mixPcm16, 0, samples, AudioTrack.WRITE_BLOCKING)
                 } else {
-                    out.write(output, 0, output.size, AudioTrack.WRITE_BLOCKING)
+                    out.write(mixOutput, 0, samples, AudioTrack.WRITE_BLOCKING)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Audio write failed", e)
@@ -612,26 +808,22 @@ class AudioEngine(context: Context) {
             } else if (++calm >= calmBlocks && bufferFrames > floorFrames &&
                 (!deckA.playing && !deckB.playing || calm >= playCalmBlocks)
             ) {
-                // Give back one block after a clean stretch. Between tracks it is safe after 10 s;
-                // on air we wait 30 s, and an underrun immediately restores the old size and pins it
-                // as the floor, so this can only recover buffer a past glitch left behind.
                 calm = 0
                 shrunk = true
                 bufferFrames = out.setBufferSizeInFrames(maxOf(floorFrames, bufferFrames - BLOCK)).takeIf { it > 0 } ?: bufferFrames
                 Log.i(TAG, "Calm: buffer back down to $bufferFrames frames")
             }
             if (framesWritten % (BLOCK * 128) == 0L) {
-                // A track Android re-creates (the output reopened under it) comes back on its whole capacity.
                 if (out.bufferSizeInFrames != bufferFrames) {
                     bufferFrames = out.setBufferSizeInFrames(bufferFrames).takeIf { it > 0 } ?: bufferFrames
                 }
-                lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY ||
-                    (device != null && isUsbSink(device) && latencyMs in 1..40)
                 if (out.getTimestamp(stamp)) {
                     val heard = stamp.framePosition + (System.nanoTime() - stamp.nanoTime) * rate / 1_000_000_000L
                     val ms = (framesWritten - heard) * 1000 / rate
-                    if (ms in 1..999) latencyMs = ms.toInt() // some outputs report stale timestamps
+                    if (ms in 1..999) latencyMs = ms.toInt()
                 }
+                lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY ||
+                    latencyMs in 1..25
             }
         }
         hint?.close()
@@ -642,49 +834,33 @@ class AudioEngine(context: Context) {
         const val FX_DECK_B = 1
         const val FX_MASTER = 2
         private const val BLOCK = 64
-
-        /** Blocks of buffer the mixer may grow to after underruns. Kept the same total as BLOCK = 256 x 6. */
         private const val MAX_BUFFER_BLOCKS = 24
 
-        /**
-         * Buffer the stream starts on. USB: two of the bursts Android's USB output pulls at a time (a 5 ms
-         * period rounded to 16 frames: 224 at 44.1 kHz, 240 at 48). Any other output: two blocks.
-         * Unlike 0.7.4 this keeps two-burst safety; only the smaller blocks are tighter.
-         * shortcut: the 5 ms is AOSP's USB HAL, not read from the phone; an output that pulls more at a
-         * time underruns once, and the buffer then grows by a block as before.
-         */
         private fun startFrames(rate: Int, target: AudioDeviceInfo?) =
             if (target != null && isUsbSink(target)) 2 * ((rate / 200 + 15) and 15.inv())
-            else max(256, 2 * BLOCK) // one burst of the phone's own output is not a safe guess
+            else max(256, 2 * BLOCK)
 
-        /** What mixing a block should take: about 0.3 ms at full clock, so 1 ms leaves most of a block spare. */
         private const val HINT_TARGET_NS = 1_000_000L
-
-        /** Seconds without an underrun before the buffer gives a block back. */
         private const val SHRINK_AFTER_S = 10
-
-        /** Same, while a deck is on air: a probe that fails leaves the floor where it was. */
         private const val PLAY_SHRINK_AFTER_S = 30
-
-        /**
-         * How fast the meters fall after a peak. It used to be about 160 dB/s: between two
-         * updates of the FLX4's LEDs (50 ms) a peak had already dropped 8 dB.
-         */
         private const val METER_FALL_DB = 24.0
-
-        /** Rates the engine runs at: what phones and USB sound cards mix at. */
         private val RATES = listOf(48000, 44100)
-
-        /** Stream encodings to try for a fast path: float keeps precision, 16-bit is universal. */
         private val ENCODINGS = listOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)
 
-        /**
-         * Low-latency audio attributes: interactive game usage tells Android AudioPolicy
-         * to use the low-latency fast path and bypass deep buffers, while never spatializing
-         * (head tracking and virtualizer filters add 30-50 ms delay, especially on Pixel 9).
-         */
+        /** Game usage asks Android AudioPolicy for its low-latency fast path without spatialization. */
         private val AUDIO_ATTRS = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .apply {
+                if (Build.VERSION.SDK_INT >= 32) {
+                    setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
+                }
+            }
+            .build()
+
+        /** Media usage required by Android 14+ `AudioManager.setPreferredMixerAttributes`. */
+        private val MEDIA_ATTRS = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .apply {
                 if (Build.VERSION.SDK_INT >= 32) {
@@ -698,7 +874,6 @@ class AudioEngine(context: Context) {
             AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_BLE_BROADCAST
         )
 
-        /** Sample formats a USB mixer may offer, worst to best. */
         private val MIXER_ENCODINGS = intArrayOf(
             AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_24BIT_PACKED,
             AudioFormat.ENCODING_PCM_32BIT, AudioFormat.ENCODING_PCM_FLOAT
@@ -733,11 +908,6 @@ class AudioEngine(context: Context) {
     }
 }
 
-/**
- * ADPF (Android 12+): tells the scheduler how long mixing a block may take, so it raises the clock or
- * moves the mixer to a bigger core before a block runs late, not after an underrun. Created on the mixer.
- * A class of its own so that no method of the engine refers to an API older phones lack.
- */
 @TargetApi(31)
 private class MixHint(context: Context, targetNanos: Long) {
     private val session = runCatching {

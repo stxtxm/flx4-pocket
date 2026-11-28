@@ -1,7 +1,8 @@
 # Architecture
 
-FLX4 Pocket is an Android-only app with no native code and no runtime
-dependency: it uses the platform MIDI, MediaCodec, AudioTrack, SAF and
+FLX4 Pocket is an Android-only app with no external third-party runtime
+dependencies: it uses the platform MIDI, MediaCodec, AAudio (`libaaudio.so`
+via a small C++17 JNI shim on API 27+, with an `AudioTrack` fallback), SAF and
 PackageInstaller APIs directly.
 
 ## Data flow
@@ -19,7 +20,7 @@ touch UI ──┐        ▼                                        ▼
 FLX4 MIDI ─┘   (wiring)        │  trim, EQ, filter, pad FX per deck
  Flx4Midi ─► Flx4Decoder       │  faders, crossfader, Beat FX, cue bus, limiter
                                ▼
-                    AudioTrack: stereo, split cue or 4 channels
+                  AAudio / AudioTrack: stereo, split cue or 4 ch
                                │ master output, sample for sample
                                ▼
                     Recorder ─► 24-bit WAV in Music/FLX4 Pocket
@@ -31,7 +32,8 @@ FLX4 MIDI ─┘   (wiring)        │  trim, EQ, filter, pad FX per deck
 | --- | --- | --- |
 | DSP and deck logic | `Deck`, `Fx`, `Dsp`, `MixerMath`, `BeatGrid`, `BpmAnalyzer`, `MusicalKey` (`ChromaAccumulator`), `Waveform`, `PcmRing`, `Recorder` | yes |
 | Controller protocol | `Flx4Protocol` (`Flx4Decoder`), `MidiMap` | yes |
-| Platform I/O | `AudioEngine`, `AudioSource`, `PcmDecoder`, `Flx4Midi`, `Library`, `TrackInfo`, `Update*` | no |
+| Platform I/O | `AudioEngine`, `AAudioOutput`, `AudioSource`, `PcmDecoder`, `Flx4Midi`, `Library`, `TrackInfo`, `Update*` | no |
+| Native audio shim | `aaudio_output.cpp` (`dlopen("libaaudio.so")` real-time callback) | no |
 | Screen | `MainActivity`, `DeckPanel`, `WaveformView`, `Controls`, `UpdateUi` | no |
 
 The first two layers hold all the behaviour and are what the JVM tests
@@ -40,34 +42,40 @@ drive it with an in-memory source.
 
 ## Audio engine
 
-`AudioEngine` owns one `AudioTrack` and one high-priority thread that mixes
-64-frame blocks (1.4 ms at 44.1 kHz, 1.3 ms at 48 kHz). Both decks render into
-the same block, so there is no second player clock to drift against. The
-buffer and its safety margins are unchanged from the 128-frame version: only
-the granularity at which a control order reaches the audio is tighter.
+`AudioEngine` mixes both decks into unified 64-frame blocks (1.4 ms at 44.1 kHz,
+1.3 ms at 48 kHz), so there is no second player clock to drift against. On Android
+8.1+ (API 27+), it prefers native **AAudio** (`AAudioOutput` +
+`aaudio_output.cpp`, statically STL-free with `dlopen("libaaudio.so")`), falling
+back to a high-priority `AudioTrack` thread only on API 26 or if AAudio fails
+to open.
 
-**Output rate and low-latency path.** Android routes a stream through a
-low-latency path without resamplers only when the stream rate matches the output mixer.
-On USB: from Android 14 the engine asks for a 44.1 kHz mixer (`setPreferredMixerAttributes`),
-or opens at the USB native rate (48 kHz), ensuring zero resampling in AudioFlinger.
-Using `USAGE_GAME` and `SPATIALIZATION_BEHAVIOR_NEVER` bypasses Android 15's Spatializer
-and deep-buffer media policy. On devices where 4 channels is not natively mixed by the HAL
-(such as the Pixel 9 family), stereo is used directly to prevent software downmixing delay.
-The status line shows the active rate, `fast` when low-latency is active, and the measured delay (~15-20 ms).
+**Output rate and low-latency path.** Android routes a stream through its
+fast low-latency path (`PERFORMANCE_MODE_LOW_LATENCY`, `MMAP`/`EXCLUSIVE` or
+fast `SHARED`, and `SCHED_FIFO` callback priority) only when the stream format
+and rate match the HAL without software resampling or spatial processing.
+On USB interfaces such as the DDJ-FLX4, `tryStartAAudio` probes `EXCLUSIVE` and
+`SHARED` modes across native rates and formats before starting audio; if low
+latency is still missed on Android 14+, it queries `getSupportedMixerAttributes`
+and calls `setPreferredMixerAttributes` with `USAGE_MEDIA` (required by Android
+14+) to align the USB hardware mixer at 44.1 kHz or native 48 kHz. On the
+`AudioTrack` fallback, `setStartThresholdInFrames` (API 31+) prevents Android
+from pre-buffering full capacity before starting. On devices where 4 channels
+is not natively mixed by the HAL (such as the Pixel 9 family), stereo is used
+directly to avoid software downmixing delay. The status line shows `AAudio` /
+`fast` when low-latency is active, sample rate, and measured output delay.
 
-**Buffer.** On USB the stream starts on two bursts of buffer (2 x 5 ms, AOSP's
-USB period, rounded to 16 frames), elsewhere on 256 frames; it grows by one 64-frame
-block after an underrun (up to twenty-four, the same total as 256 x 6) and gives one
-back after 10 s without an underrun between tracks, or 30 s while a deck plays. It never
-goes below the size it started on, and a size that underruns again is pinned as
-a floor, so a past glitch does not leave the buffer inflated for the rest of the
-set. Two-burst start + smaller blocks + lower CPU is safer than 0.7.4's
-one-burst start. Every 128 blocks the engine sets the size again, since a track
-Android re-creates comes back on its whole capacity.
+**Buffer.** AAudio streams start near two hardware bursts (~8–10 ms when bursts
+are 4–5 ms, floored around ~6 ms on tiny USB periods); the `AudioTrack`
+fallback starts on two 5 ms bursts on USB (or 256 frames elsewhere). Both
+backends monitor underruns (`AAudioStream_getXRunCount` / `AudioTrack.getUnderrunCount`),
+growing by one burst/64-frame block after a glitch (up to a ~40 ms ceiling) and
+shrinking back toward the active floor after 10 s idle or 30 s of glitch-free
+playback, pinning any size that underruns again so one stall never inflates
+latency for the rest of the set.
 
 **Controller input.** MIDI bytes are decoded on the MIDI port's own reader
-thread, raised to audio priority. What changes the sound (knobs and faders
-except TEMPO, the jogs, CUE, PLAY on a loaded deck, JOG touch, the pads) is
+thread, raised to audio priority. Performance controls (knobs and faders except
+TEMPO, jogs, `CUE`, `PLAY`, `SYNC`, `MASTER`, `JOG` touch, pads) are
 applied there at once, through the decks' locks and volatile fields, unless an
 earlier press still waits for the main thread (order is kept); the rest,
 the LEDs and every View go to the main thread as asynchronous messages, which
@@ -209,21 +217,26 @@ the same reason.
   nearer of half, same and double speed (87 against 174 BPM is one tempo, and
   so is 80 against 160), recomputed every block so it follows the master's
   tempo; the octave it picked holds while the master's grid stays the same.
-  A synced deck is locked to the master's grid, as on rekordbox, so the
-  follower never needs a second SYNC press: more than 2 % of a beat off (a
-  SYNC press, PLAY, a seek, a cue jump, a grid analysed again, the master
-  starting under it), it lands on the master's beat in its next block,
-  crossfaded like any jump; under that, a correction of at most ±0.4 % holds
-  the phase without moving the playhead. A jog, a scratch, a beat roll or a
-  loop point held under the jog is left alone, and the beat comes back once
-  it is released. A settled loop is different: its points are on the grid, so
-  it is aligned like the rest of the deck and its first kick stays on the
-  master's kick as it wraps. Before locking, `alignGridToKick` compares the low
-  band of each waveform on the beat and half a beat later: an analysis grid
-  that sat on a hat is moved onto the kick instead of locking in countertime.
-  When launching from a cue or beat near the master kick, playback starts
-  from the beginning of the transient with proportional pitch bend phase
-  tracking, avoiding skipped beats or crossfade comb-filtering.
+  A synced deck locks to the master's grid as on rekordbox, and `BpmAnalyzer.anchor()`
+  steps onto the leading attack edge of the first kick (`|grid4` analysis cache)
+  so transients line up at sample zero rather than inside the kick body. When
+  launching a paused synced deck via `PLAY` with Quantize enabled, `Deck` arms
+  a sample-accurate launch (`syncLaunchPending` / `syncDelayFrames`) and waits
+  until the exact frame the master hits a shared beat (across 0.5x, 1x, or 2x
+  octaves) so Beat 1's kick starts intact on the master's kick without chopping
+  the attack or skipping to Beat 2; if pressed within 0.04 beats right after the
+  beat, playback starts immediately from sample 0 and catches up smoothly via a
+  temporary pitch bend (`<= ±5%`). Pressing `SYNC` while a deck is already
+  playing aligns directly along the shortest phase path (`alignToMasterPhase`)
+  without pre-snapping to the follower's own grid, avoiding double jumps near
+  half-beat. Before locking, `alignGridToKick` compares the low band on the beat
+  and half a beat later so a grid on a hat shifts onto the kick. For jumps or
+  already-playing decks more than 2 % of a beat off, the playhead lands on the
+  master's beat crossfaded over 3 ms (12 ms on initial engage); under 2 %,
+  smooth speed bend holds phase without moving the playhead. A jog, a scratch,
+  a beat roll or a loop point held under the jog is left alone, and phase
+  re-locks once released. A settled loop aligns like the rest of the deck so
+  its first kick stays on the master's kick as it wraps.
   `moveGrid` carries the loop points with an anchor correction, so a wrap does
   not put the deck back on the old phase. The initial snap and the running
   correction crossfade over 12 ms; a parked master gives one alignment at the

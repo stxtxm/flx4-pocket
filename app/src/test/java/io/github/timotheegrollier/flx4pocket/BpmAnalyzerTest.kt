@@ -142,7 +142,32 @@ class BpmAnalyzerTest {
         val late = first + Math.round((295.0 - first) / beat) * beat // a kick near the end of the track
         val gridBeat = 60.0 / grid.bpm
         val nearest = grid.anchorSec + Math.round((late - grid.anchorSec) / gridBeat) * gridBeat
-        assertEquals("grid against kick at ${late}s", late, nearest, 0.010)
+        assertEquals("grid against kick at ${late}s", late, nearest, 0.008)
+    }
+
+    @Test
+    fun `realistic kick with transient click and long sub body anchors on the attack start`() {
+        val rate = 44100
+        val bpm = 128.0
+        val first = 0.250
+        val period = rate * 60.0 / bpm
+        val onsets = BpmAnalyzer.Onsets(rate)
+        val block = FloatArray(rate * 2)
+        for (second in 0 until 60) {
+            for (f in 0 until rate) {
+                val since = ((second.toLong() * rate + f - first * rate) % period + period) % period / rate
+                // Typical punchy techno/house kick: crisp attack click + 55 Hz sub decay over 180 ms
+                val click = Math.exp(-since * 220.0) * Math.sin(2 * Math.PI * 180.0 * since) * 0.4
+                val sub = Math.exp(-since * 12.0) * Math.sin(2 * Math.PI * 55.0 * since) * 0.9
+                val v = (click + sub).toFloat()
+                block[f * 2] = v
+                block[f * 2 + 1] = v
+            }
+            onsets.add(block, rate)
+        }
+        val grid = onsets.estimate()!!
+        assertEquals(bpm, grid.bpm, 0.02)
+        assertOnBeat(grid.anchorSec, expected = first, bpm = bpm)
     }
 
     @Test
