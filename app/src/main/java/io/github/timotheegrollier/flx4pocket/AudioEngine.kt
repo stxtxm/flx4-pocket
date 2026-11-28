@@ -586,15 +586,15 @@ class AudioEngine(context: Context) {
         const val FX_DECK_A = 0
         const val FX_DECK_B = 1
         const val FX_MASTER = 2
-        private const val BLOCK = 256
+        private const val BLOCK = 128
 
-        /** Blocks of buffer the mixer may grow to after underruns. */
-        private const val MAX_BUFFER_BLOCKS = 6
+        /** Blocks of buffer the mixer may grow to after underruns. Kept the same total as BLOCK = 256 x 6. */
+        private const val MAX_BUFFER_BLOCKS = 12
 
         /**
          * Buffer the stream starts on. USB: two of the bursts Android's USB output pulls at a time (a 5 ms
          * period rounded to 16 frames: 224 at 44.1 kHz, 240 at 48). Any other output: two blocks.
-         * This is intentionally not the absolute minimum: 0.7.4 proved one burst can underrun on a busy phone.
+         * Unlike 0.7.4 this keeps two-burst safety; only the smaller blocks are tighter.
          * shortcut: the 5 ms is AOSP's USB HAL, not read from the phone; an output that pulls more at a
          * time underruns once, and the buffer then grows by a block as before.
          */

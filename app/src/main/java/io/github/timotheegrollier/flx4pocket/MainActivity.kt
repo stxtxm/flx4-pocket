@@ -1171,6 +1171,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     /** Shows [found] as the library. */
     internal fun setLibrary(found: List<Track>) { // internal: the UI test fills the library directly
+        if (tracks == found) return // periodic scans must not cancel/restart tag + key analysis
         tracks.clear()
         tracks.addAll(found)
         refreshFolders()

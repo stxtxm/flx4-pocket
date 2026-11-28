@@ -41,7 +41,7 @@ drive it with an in-memory source.
 ## Audio engine
 
 `AudioEngine` owns one `AudioTrack` and one high-priority thread that mixes
-256-frame blocks (5.8 ms at 44.1 kHz, 5.3 ms at 48 kHz). Both decks render into
+128-frame blocks (2.9 ms at 44.1 kHz, 2.7 ms at 48 kHz). Both decks render into
 the same block, so there is no second player clock to drift against.
 
 **Output rate.** Android gives a stream its low-latency ("fast") path only
@@ -63,8 +63,8 @@ anyway: the engine then plays stereo.
 
 **Buffer.** On USB the stream starts on two bursts of buffer (2 x 5 ms, AOSP's
 USB period, rounded to 16 frames), elsewhere on two blocks; it grows by one block after an
-underrun (up to six) and gives one back after 10 s without an underrun, while
-no deck plays and never below its starting size. This is safer on a busy phone than a one-burst start. A size
+underrun (up to twelve, same total as 256 x 6) and gives one back after 10 s without an underrun, while
+no deck plays and never below its starting size. Two-burst start + smaller blocks + lower CPU is safer than 0.7.4's one-burst start. A size
 that underruns again once reached that way is not tried again. Every 64
 blocks the engine sets the size again, since a track Android re-creates comes
 back on its whole capacity.

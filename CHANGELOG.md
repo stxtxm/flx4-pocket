@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.6
+
+Lower block granularity **without** reverting dropout safety.
+
+### Changed
+
+- **128-frame blocks** (2.7 ms at 48 kHz) instead of 256, **keeping two-burst start on USB** (unlike dropout-prone 0.7.4).
+- `MAX_BUFFER_BLOCKS=12` on 128 keeps same total underrun safety margin as 256 x 6.
+- Periodic library scans no-op when folder contents are unchanged: no restarting tag/key analysis, less CPU stealing.
+
 ## 0.7.5
 
 Stable audio under load, vivid loops, colour settings, and rekordbox-style loop LEDs.
