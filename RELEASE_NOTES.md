@@ -1,8 +1,12 @@
-FLX4 Pocket 0.7.4
+FLX4 Pocket 0.7.5
 
-Lower app-side latency and persistent settings:
+Stable audio under load, vivid loops, colour settings, rekordbox-style loop LEDs:
 
-- Mixer uses 128-frame blocks instead of 256 (2.7 ms at 48 kHz).
-- USB output starts on one burst; non-USB starts on one block; underrun growth and shrink-back keep total safety margin, with a reduced steady-state latency.
-- New SETTINGS menu: disable vertical/upright mode and lock landscape across app switches; waveform size and zoom; keep screen on; panel folding; audio output shortcut; headphones over 2 channels.
-- REC recording folder can be chosen with Android's folder picker and is remembered; reset to Music/FLX4 Pocket.
+- Revert 0.7.4's aggressive one-burst/128-frame audio shrink to stable 256-frame blocks and two-burst start; underrun growth/shrink safeguards stay.
+- Reduce audio-thread CPU: skip headphones cue computation when no headphones output exists.
+- Library folder scans run on a min-priority worker; screen-rate callbacks stay removed while paused.
+- Active loop blinks IN and OUT LEDs, as rekordbox on the official app.
+- Library auto-refreshes downloads: ContentObserver + 1.5 s polling; `.pending` files ignored; no app switch.
+- Beat sync clears held nudges before locking, and `setGrid` is synchronized.
+- Loop regions are a vivid colour on scrolling waveforms and overview, with thicker brighter edges.
+- Settings -> Couleurs waveform: persisted #RRGGBB / #AARRGGBB for loop, bass, mids, highs.

@@ -121,6 +121,8 @@ class Library(private val context: Context) {
     }
 
     private fun isAudio(name: String, mime: String): Boolean {
+        // Android download providers expose incomplete files as `*.pending`; don't show/try to decode them.
+        if (name.endsWith(".pending", ignoreCase = true)) return false
         if (mime.startsWith("audio/")) return true
         val extension = name.substringAfterLast('.', "").lowercase()
         return extension in AUDIO_EXTENSIONS

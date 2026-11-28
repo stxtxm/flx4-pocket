@@ -454,15 +454,19 @@ class AudioEngine(context: Context) {
             // Faders glide across the block: a gain stepping every 5.8 ms buzzes and clicks on cuts.
             val stepA = (gainA - lastGainA) / BLOCK
             val stepB = (gainB - lastGainB) / BLOCK
+            // The cue bus is tapped before the faders, like the FLX4's own: a deck closed on the
+            // crossfader still shows, and cues, its level. Compute it only if a headphones bus exists.
+            val split = splitCue && channels == 2
+            val needCue = channels == 4 || split
             val pflA = if (deckA.cueEnabled) 1f else 0f
             val pflB = if (deckB.cueEnabled) 1f else 0f
             var peakA = 0f
             var peakB = 0f
             for (i in 0 until BLOCK) {
-                // The cue bus and the channel meters are tapped before the faders, like the
-                // FLX4's own: a deck closed on the crossfader still shows, and cues, its level.
-                cueL[i] = aL[i] * pflA + bL[i] * pflB
-                cueR[i] = aR[i] * pflA + bR[i] * pflB
+                if (needCue) {
+                    cueL[i] = aL[i] * pflA + bL[i] * pflB
+                    cueR[i] = aR[i] * pflA + bR[i] * pflB
+                }
                 peakA = max(peakA, max(abs(aL[i]), abs(aR[i])))
                 peakB = max(peakB, max(abs(bL[i]), abs(bR[i])))
                 val gA = lastGainA + stepA * (i + 1)
@@ -494,7 +498,6 @@ class AudioEngine(context: Context) {
             val phones = headphoneGain.coerceIn(0f, 1f)
             val mix = headphoneMix.coerceIn(0f, 1f)
             val masterToCue = if (masterCue) 1f else 0f
-            val split = splitCue && channels == 2
             var peakL = 0f
             var peakR = 0f
             val tape = recorder?.take()
@@ -583,20 +586,20 @@ class AudioEngine(context: Context) {
         const val FX_DECK_A = 0
         const val FX_DECK_B = 1
         const val FX_MASTER = 2
-        private const val BLOCK = 128
+        private const val BLOCK = 256
 
-        /** Blocks of buffer the mixer may grow to after underruns. Kept the same total as BLOCK = 256 x 6. */
-        private const val MAX_BUFFER_BLOCKS = 12
+        /** Blocks of buffer the mixer may grow to after underruns. */
+        private const val MAX_BUFFER_BLOCKS = 6
 
         /**
-         * Buffer the stream starts on. USB: one of the bursts Android's USB output pulls at a time (a 5 ms
-         * period rounded to 16 frames: 224 at 44.1 kHz, 240 at 48). Any other output: one block, since the
-         * buffer grows by a block after an underrun and never shrinks below its starting size.
+         * Buffer the stream starts on. USB: two of the bursts Android's USB output pulls at a time (a 5 ms
+         * period rounded to 16 frames: 224 at 44.1 kHz, 240 at 48). Any other output: two blocks.
+         * This is intentionally not the absolute minimum: 0.7.4 proved one burst can underrun on a busy phone.
          * shortcut: the 5 ms is AOSP's USB HAL, not read from the phone; an output that pulls more at a
          * time underruns once, and the buffer then grows by a block as before.
          */
         private fun startFrames(rate: Int, target: AudioDeviceInfo?) =
-            if (target != null && isUsbSink(target)) ((rate / 200 + 15) and 15.inv()) else BLOCK
+            if (target != null && isUsbSink(target)) 2 * ((rate / 200 + 15) and 15.inv()) else 2 * BLOCK
 
         /** What mixing a block should take: about 0.3 ms at full clock, so 1 ms leaves most of a block spare. */
         private const val HINT_TARGET_NS = 1_000_000L

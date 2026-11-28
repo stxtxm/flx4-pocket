@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.5
+
+Stable audio under load, vivid loops, colour settings, and rekordbox-style loop LEDs.
+
+### Fixed
+
+- **Dropouts:** revert 0.7.4's aggressive audio shrink (128-frame blocks + one-burst start) back to
+  stable 256-frame blocks and two-burst start on USB / two blocks elsewhere; growth/shrink safeguards stay.
+- **CPU / dropouts:** do not compute the headphones cue bus when no headphones output exists;
+  library folder scans run on a `MIN_PRIORITY` worker instead of the general pool; screen-rate callbacks
+  stay removed while paused; `scanWorker` shuts down.
+- **Controller LEDs:** an active loop now blinks **IN** and **OUT**, as rekordbox on the official app.
+- **Library auto-refresh:** register `ContentObserver`s on shared audio + added SAF trees; debounce callbacks;
+  poll while library is open (1.5 s) for providers without callbacks; `.pending` download files are ignored
+  until complete; no app switch needed. `scanWorker` already min-priority.
+- **Beat sync:** `SYNC` clears held `nudge` and `jogBend` before locking; `releaseSync` clears both;
+  `setGrid` is synchronized. Existing rekordbox-style tempo octave + phase lock retained.
+
+### Changed
+
+- **Waveform loops:** loop region in a vivid `WaveColors.LOOP` (`#FFF000` default) with thicker, brighter
+  edges on scrolling waveforms and overview; active loops more opaque.
+- **Settings → Couleurs waveform:** `#RRGGBB` / `#AARRGGBB` fields for loop, bass, mids, highs; persisted.
+
 ## 0.7.4
 
 Lower app-side audio latency and a persistent settings menu.

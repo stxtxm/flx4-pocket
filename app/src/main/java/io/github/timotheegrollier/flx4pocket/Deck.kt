@@ -408,6 +408,7 @@ class Deck(val index: Int) {
         this.key = key
     }
 
+    @Synchronized
     fun setGrid(bpm: Double, anchorSec: Double, confidence: Double) {
         grid = BeatGrid(bpm = bpm.coerceIn(0.0, 300.0), anchorSec = anchorSec)
         gridConfidence = confidence
@@ -462,6 +463,7 @@ class Deck(val index: Int) {
         followTempo(master)
         syncEnabled = true
         jogBend = 0.0 // a push just before SYNC must not be kept as a nudge
+        nudge = 0.0 // neither must a held tempo-nudge button from just before SYNC
         return true
     }
 
@@ -488,6 +490,8 @@ class Deck(val index: Int) {
         tempoRate *= syncFactor
         tempoRange = TEMPO_RANGES.firstOrNull { it >= tempoRange - 1e-9 && it >= abs(tempoRate - 1.0) } ?: TEMPO_RANGES.last()
         setTempoNormalized((tempoRate - 1.0) / tempoRange)
+        nudge = 0.0
+        jogBend = 0.0
     }
 
     private fun releaseSyncInternal() {

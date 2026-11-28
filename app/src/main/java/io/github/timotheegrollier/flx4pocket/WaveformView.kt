@@ -20,9 +20,20 @@ import kotlin.math.min
 
 /** Colours shared by the two waveform views and the hot-cue pads. */
 object WaveColors {
-    const val LOW = 0xFF2F6BFF.toInt()
-    const val MID = 0xFFFF9A2E.toInt()
-    const val HIGH = 0xFFF4F7FB.toInt()
+    /** Shared, persisted-adjustable colours. `const` -> `@JvmField var` so settings can change them. */
+    @JvmField
+    @Volatile
+    var LOW = 0xFF2F6BFF.toInt()
+    @JvmField
+    @Volatile
+    var MID = 0xFFFF9A2E.toInt()
+    @JvmField
+    @Volatile
+    var HIGH = 0xFFF4F7FB.toInt()
+    /** Active/inactive loop region: deliberately not the deck accent, so loops pop out. */
+    @JvmField
+    @Volatile
+    var LOOP = 0xFFFFF000.toInt()
     const val CUE = 0xFFFF8A00.toInt()
     const val MEMORY = 0xFFFF3B3B.toInt()
     val HOT_CUES = intArrayOf(
@@ -227,13 +238,16 @@ class WaveformView @JvmOverloads constructor(context: Context, attrs: AttributeS
         paint.style = Paint.Style.FILL
         if (end > start) {
             val x1 = ((end - left) / secondsPerPixel).toFloat()
-            paint.color = accent
-            paint.alpha = if (d.loopActive) 70 else 28
+            paint.color = WaveColors.LOOP
+            paint.alpha = if (d.loopActive) 96 else 44
             canvas.drawRect(x0, 0f, x1, h, paint)
             paint.alpha = 255
-            canvas.drawRect(x1 - density, 0f, x1, h, paint)
+            // Both edges in a vivid colour, thicker when active: loops are obvious at a glance.
+            val edge = (if (d.loopActive) 1.6f else 1.0f) * density
+            canvas.drawRect(x0, 0f, x0 + edge, h, paint)
+            canvas.drawRect(x1 - edge, 0f, x1, h, paint)
         }
-        paint.color = accent
+        paint.color = WaveColors.LOOP
         canvas.drawRect(x0, 0f, x0 + density, h, paint)
     }
 
@@ -372,13 +386,14 @@ class OverviewView @JvmOverloads constructor(context: Context, attrs: AttributeS
         canvas.drawLines(lines, split, lines.size - split, paint)
 
         if (d.loopInSec >= 0.0 && d.loopOutSec > d.loopInSec) {
-            paint.color = accent
-            paint.alpha = if (d.loopActive) 110 else 50
-            canvas.drawRect(
-                (d.loopInSec / duration * w).toFloat(), 0f,
-                (d.loopOutSec / duration * w).toFloat(), h, paint
-            )
+            paint.color = WaveColors.LOOP
+            paint.alpha = if (d.loopActive) 120 else 60
+            val x0 = (d.loopInSec / duration * w).toFloat()
+            val x1 = (d.loopOutSec / duration * w).toFloat()
+            canvas.drawRect(x0, 0f, x1, h, paint)
             paint.alpha = 255
+            canvas.drawRect(x0, 0f, x0 + density, h, paint)
+            canvas.drawRect(x1 - density, 0f, x1, h, paint)
         }
         val cues = d.hotCues
         for (i in cues.indices) {

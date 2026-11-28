@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.database.ContentObserver
+import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -128,9 +130,27 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private val infoWorker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "library-info").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
     }
+    /** Library folder scans must not steal CPU from the mixer while a set is playing. */
+    private val scanWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "library-scan").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }
     private val libraryGeneration = AtomicInteger()
     private val rowsRefreshQueued = AtomicBoolean()
     private val loadedTracks = arrayOfNulls<Track>(2)
+
+    /** Re-scan automatically when a provider reports a download / file / folder change. */
+    private val libraryObserver = object : ContentObserver(ui) {
+        override fun onChange(selfChange: Boolean, uri: Uri?) = scheduleScanLibrary()
+    }
+    /** Debounce bursts of ContentObserver callbacks into one min-priority scan. */
+    private val scanRunnable = Runnable { if (resumed) scanLibrary(showScanning = false) }
+    /** Poll while the library is open, for providers that don't emit change callbacks. */
+    private val libraryPoll = object : Runnable {
+        override fun run() {
+            if (resumed && libraryVisible && hasMusic()) scanLibrary(showScanning = false)
+            ui.postDelayed(this, LIBRARY_POLL_MS)
+        }
+    }
 
     /** Where each FLX4 tempo fader sits (-1..1, + at the bottom), NaN until it moves. */
     private val tempoFaders = doubleArrayOf(Double.NaN, Double.NaN)
@@ -159,6 +179,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private var midiName: String? = null
     private var frame = 0
     private var lastBackPress = 0L
+    private var resumed = false
     private var recordingName = ""
 
     private val preferences by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
@@ -188,6 +209,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         volumeControlStream = AudioManager.STREAM_MUSIC
         applyKeepScreenOn()
         applyOrientationLock()
+        applyWaveColors()
 
         engine = AudioEngine(this)
         engine.splitCue = preferences.getBoolean(PREF_SPLIT, false)
@@ -229,16 +251,25 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         applyOrientationLock()
         applyKeepScreenOn()
         updates.onResume()
         // Back in the app: a track deleted from the phone meanwhile drops out of the list.
+        registerLibraryObservers()
         if (hasMusic()) scanLibrary()
+        ui.removeCallbacks(libraryPoll)
+        ui.postDelayed(libraryPoll, LIBRARY_POLL_MS)
         Choreographer.getInstance().postFrameCallback(this)
         frameLead?.start()
     }
 
     override fun onPause() {
+        // Keep the ticker: it updates lastPlayedAt for the foreground service and the controller LEDs.
+        // Only stop screen-rate callbacks; the audio thread must not lose CPU to a stopped mix.
+        resumed = false
+        ui.removeCallbacks(scanRunnable)
+        ui.removeCallbacks(libraryPoll)
         Choreographer.getInstance().removeFrameCallback(this)
         frameLead?.stop()
         super.onPause()
@@ -246,11 +277,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
+        unregisterLibraryObservers()
         stopService(Intent(this, PlaybackService::class.java))
         updates.stop()
         midi.close()
         engine.close()
         work.shutdownNow()
+        scanWorker.shutdownNow()
         getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focusRequest)
         super.onDestroy()
     }
@@ -456,6 +489,25 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
+    /** Pushes the persisted waveform / loop colours into the shared waveform palette. */
+    private fun applyWaveColors() {
+        WaveColors.LOW = readColor(PREF_WAVEFORM_LOW, DEFAULT_WAVE_LOW)
+        WaveColors.MID = readColor(PREF_WAVEFORM_MID, DEFAULT_WAVE_MID)
+        WaveColors.HIGH = readColor(PREF_WAVEFORM_HIGH, DEFAULT_WAVE_HIGH)
+        WaveColors.LOOP = readColor(PREF_LOOP_COLOR, DEFAULT_LOOP_COLOR)
+    }
+
+    private fun readColor(key: String, default: String): Int =
+        preferences.getString(key, null)?.let(::parseColorOrNull) ?: parseColorOrNull(default) ?: Color.WHITE
+
+    private fun parseColorOrNull(value: String): Int? = try {
+        Color.parseColor(value.trim().let { if (it.startsWith("#")) it else "#$it" })
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+    private fun formatColor(color: Int): String = "#%08X".format(color)
+
     /** Held upright, the screen remembers its own panels and waveform height; landscape keeps the keys it always had. */
     private fun scoped(key: String) = if (upright) "$key.upright" else key
 
@@ -634,8 +686,17 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             midi.setLed(index, MidiMap.NOTE_CUE_CHANNEL, d.cueEnabled)
             // IN or OUT blinks while the jog moves its loop point, as with rekordbox.
             val blink = SystemClock.uptimeMillis() / 250 % 2 == 0L
-            midi.setLed(index, MidiMap.NOTE_LOOP_IN, if (d.loopAdjust == Deck.ADJUST_IN) blink else d.loopInSec >= 0.0)
-            midi.setLed(index, MidiMap.NOTE_LOOP_OUT, if (d.loopAdjust == Deck.ADJUST_OUT) blink else d.loopActive)
+            // An active loop blinks both LEDs, like rekordbox on the official app.
+            midi.setLed(index, MidiMap.NOTE_LOOP_IN, when {
+                d.loopAdjust == Deck.ADJUST_IN -> blink
+                d.loopActive -> blink
+                else -> d.loopInSec >= 0.0
+            })
+            midi.setLed(index, MidiMap.NOTE_LOOP_OUT, when {
+                d.loopAdjust == Deck.ADJUST_OUT -> blink
+                d.loopActive -> blink
+                else -> false
+            })
             midi.setLed(index, MidiMap.NOTE_HOT_CUE_MODE, mode == Deck.PAD_HOT_CUE)
             midi.setLed(index, MidiMap.NOTE_PAD_FX1_MODE, mode == Deck.PAD_FX1)
             midi.setLed(index, MidiMap.NOTE_BEAT_JUMP_MODE, mode == Deck.PAD_BEAT_JUMP)
@@ -1030,6 +1091,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         }
         preferences.edit().putStringSet(key, sources(key) + picked.map { it.toString() }).apply()
+        registerLibraryObservers()
         scanLibrary()
     }
 
@@ -1054,6 +1116,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 gone.forEach {
                     runCatching { contentResolver.releasePersistableUriPermission(Uri.parse(it), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                 }
+                registerLibraryObservers()
                 scanLibrary()
             }
             .setNegativeButton(R.string.cancel, null)
@@ -1073,12 +1136,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             .show()
     }
 
-    private fun scanLibrary() {
-        libraryInfo.text = "Scanning…"
+    private fun scanLibrary(showScanning: Boolean = true) {
+        if (showScanning) libraryInfo.text = "Scanning…"
         val folders = sources(PREF_FOLDERS).map(Uri::parse)
         val files = sources(PREF_FILES).map(Uri::parse)
         val hidden = sources(PREF_HIDDEN)
-        work.execute {
+        scanWorker.execute {
             val found = try {
                 library.scan(folders, files).filter { it.uri.toString() !in hidden }
             } catch (_: Exception) {
@@ -1087,6 +1150,24 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             ui.post { setLibrary(found) }
         }
     }
+
+    /** Debounce provider callbacks; called for downloads that are pending or have just completed. */
+    private fun scheduleScanLibrary() {
+        if (!resumed) return
+        ui.removeCallbacks(scanRunnable)
+        ui.postDelayed(scanRunnable, LIBRARY_DEBOUNCE_MS)
+    }
+
+    /** Observe shared storage and every added SAF tree for changes. */
+    private fun registerLibraryObservers() {
+        unregisterLibraryObservers()
+        runCatching { contentResolver.registerContentObserver(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, libraryObserver) }
+        (sources(PREF_FOLDERS) + sources(PREF_FILES)).forEach { source ->
+            runCatching { contentResolver.registerContentObserver(Uri.parse(source), true, libraryObserver) }
+        }
+    }
+
+    private fun unregisterLibraryObservers() = runCatching { contentResolver.unregisterContentObserver(libraryObserver) }
 
     /** Shows [found] as the library. */
     internal fun setLibrary(found: List<Track>) { // internal: the UI test fills the library directly
@@ -1584,6 +1665,31 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 })
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
+        fun colorField(label: String, key: String, default: String) {
+            content.addView(TextView(this).apply {
+                text = label
+                setTextColor(getColor(R.color.text_dim))
+                textSize = 13f
+            })
+            val edit = EditText(this).apply {
+                setSingleLine(true)
+                hint = "#RRGGBB ou #AARRGGBB"
+                setText(formatColor(readColor(key, default)))
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            edit.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable) {
+                    val parsed = parseColorOrNull(s.toString()) ?: return
+                    preferences.edit().putString(key, formatColor(parsed)).apply()
+                    applyWaveColors()
+                    waves.forEach { it.invalidate() }
+                    panels.forEach { it.invalidate() }
+                }
+            })
+            content.addView(edit)
+        }
 
         section("Affichage")
         check("Désactiver le mode vertical / verrouiller paysage", PREF_DISABLE_UPRIGHT, false) {
@@ -1606,6 +1712,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 layoutPanels()
             }
         }
+
+        section("Couleurs waveform")
+        colorField("Boucle (plus visible)", PREF_LOOP_COLOR, DEFAULT_LOOP_COLOR)
+        colorField("Basse", PREF_WAVEFORM_LOW, DEFAULT_WAVE_LOW)
+        colorField("Mids", PREF_WAVEFORM_MID, DEFAULT_WAVE_MID)
+        colorField("Aigus", PREF_WAVEFORM_HIGH, DEFAULT_WAVE_HIGH)
 
         section("Audio")
         content.addView(TextView(this).apply {
@@ -1731,6 +1843,14 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         const val PREF_DISABLE_UPRIGHT = "disable_upright"
         const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
         const val PREF_RECORDING_TREE = "recording_tree"
+        const val PREF_LOOP_COLOR = "wave_loop_color"
+        const val PREF_WAVEFORM_LOW = "wave_low_color"
+        const val PREF_WAVEFORM_MID = "wave_mid_color"
+        const val PREF_WAVEFORM_HIGH = "wave_high_color"
+        const val DEFAULT_LOOP_COLOR = "#FFF000"
+        const val DEFAULT_WAVE_LOW = "#2F6BFF"
+        const val DEFAULT_WAVE_MID = "#FF9A2E"
+        const val DEFAULT_WAVE_HIGH = "#F4F7FB"
         val PANEL_PREFS = arrayOf("panel_deck_a", "panel_mixer", "panel_deck_b")
 
         /** Two LOAD presses closer than this are a double press (instant doubles). */
@@ -1740,6 +1860,9 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         /** Tempo fader distance (1 % of its travel) at which it takes over. */
         const val TAKEOVER = 0.02
         const val TICK_MS = 50L
+        /** Re-check added folders while open: downloads may not emit provider callbacks. */
+        const val LIBRARY_POLL_MS = 1500L
+        const val LIBRARY_DEBOUNCE_MS = 300L
 
         /** The background service stops after this long without playback. */
         const val SERVICE_IDLE_MS = 10 * 60_000L
