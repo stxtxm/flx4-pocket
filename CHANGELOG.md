@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.8
+
+Precise jog cueing: the playhead lands where the hand stops, and SHIFT + jog is a real search.
+
+### Fixed
+
+- **Scratch release:** the remaining smoothed travel is applied when the platter is released, so
+  the playhead lands exactly where the hand stopped instead of 1 to 4 ms behind it (enough to miss
+  a kick). The release is crossfaded while playing.
+- **First jog tick:** a platter tick starts the scratch itself. A touch note that arrives after
+  the first tick no longer turns that movement into a pitch bend or loses it.
+- **Vinyl mode:** the app forces vinyl mode ON on both decks at connect (`0x17`), so the platter
+  sends scratch (CC `0x22`) and not bend (CC `0x23`) after another app left it in CDJ mode.
+- **SHIFT + jog:** was 0.2 s per tick (one turn searched 144 s); now 20 ms per tick when paused,
+  and a fast temporary pitch bend while playing instead of a series of jumps.
+- **Jog bend:** the 0.7.6 block-size change had silently halved the nudge per tick; the decay is
+  now a time constant, restoring the 256-frame strength at 128 frames and at any output rate.
+- **Scratch filter:** gains are time constants too, so the feel no longer changes with the block
+  size or output rate.
+
 ## 0.7.7
 
 Library browse cursor fix and a first, tighter `SYNC` + quantize pass.

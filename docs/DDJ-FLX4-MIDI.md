@@ -40,10 +40,10 @@ Status bytes: deck 1 `0x90`/`0xB0`, deck 2 `0x91`/`0xB1`, Beat FX
 | SHIFT + CUE/LOOP CALL ► | Note | `0x3D` | Save the loop playing, or else the cue point, as a memory cue | yes |
 | Headphones CUE | Note | `0x54` | Deck in the headphone cue bus | yes |
 | SHIFT + headphones CUE | Note | `0x68` | Tap the tempo, as in rekordbox (three taps or more; see "Tap" below). Up to 0.5 it toggled quantize, which is the Q button on screen | yes |
-| Jog touch (also with SHIFT) | Note | `0x36` (`0x67`) | Scratch mode while touched | yes |
-| Jog platter, touched | CC | `0x22` | Scratch: relative, `0x40` = still, 720 ticks per turn | yes |
-| Jog side / vinyl off | CC | `0x21` / `0x23` | Pitch bend; fine positioning when paused | yes |
-| SHIFT + jog | CC | `0x29` | Search, 0.2 s per tick | yes |
+| Jog touch (also with SHIFT) | Note | `0x36` (`0x67`) | Scratch mode while touched; vinyl mode is forced ON at connect (`0x17` = `0x7F`) | yes |
+| Jog platter, touched | CC | `0x22` | Scratch: relative, `0x40` = still, 720 ticks per turn; the first tick starts the scratch even if the touch note is late | yes |
+| Jog side / vinyl off | CC | `0x21` / `0x23` | Pitch bend while playing; fine positioning, 2.5 ms per tick, when paused | yes |
+| SHIFT + jog | CC | `0x29` | Search: 20 ms per tick when paused, a fast temporary bend while playing (not jumps) | yes |
 | TEMPO | CC | `0x00` + `0x20` | Pitch fader, with soft takeover (it drives the tempo once it reaches the deck's playing speed). Ignored while the deck is synced, as on Pioneer players: SYNC off keeps the tempo and hands it back. Value 0 is the "+" end (fastest) | yes |
 | TRIM | CC | `0x04` + `0x24` | Trim, unity at centre | yes |
 | EQ HI / MID / LOW | CC | `0x07` / `0x0B` / `0x0F` (+ `0x20`) | −26 / +6 dB shelf / peak / shelf, like a DJM | yes |

@@ -949,9 +949,11 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         val d = engine.decks[deck]
         direct {
         when (jog) {
-            Flx4Jog.SCRATCH -> if (d.scratching) d.scratchMove(delta * Deck.JOG_TICK_SECONDS) else d.bend(delta)
+            // The first platter tick starts the scratch itself: a touch note that arrives late
+            // must not turn it into a pitch bend or lose it.
+            Flx4Jog.SCRATCH -> d.scratchMove(delta * Deck.JOG_TICK_SECONDS)
             Flx4Jog.BEND -> d.bend(delta)
-            Flx4Jog.SEARCH -> d.seekBy(delta * 0.2)
+            Flx4Jog.SEARCH -> d.search(delta)
         }
         }
         // Any thread; a paused deck's waveform otherwise follows the jog 20 times a second.

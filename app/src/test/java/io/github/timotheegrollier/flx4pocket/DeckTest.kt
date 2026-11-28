@@ -514,6 +514,50 @@ class DeckTest {
     }
 
     @Test
+    fun `releasing a scratch lands exactly where the hand stopped`() {
+        deck.seekTo(5.0)
+        deck.scratchBegin()
+        deck.scratchMove(0.123) // released before the audio thread caught up
+        deck.scratchEnd()
+        assertEquals(5.123, deck.positionSec, 1e-9)
+    }
+
+    @Test
+    fun `a top jog tick starts a scratch even before the touch note`() {
+        deck.seekTo(5.0)
+        deck.scratchMove(0.05)
+        assertTrue(deck.scratching)
+        deck.scratchEnd()
+        assertEquals(5.05, deck.positionSec, 1e-9)
+    }
+
+    @Test
+    fun `shift search steps a paused deck 20 ms per tick`() {
+        deck.seekTo(5.0)
+        deck.search(1)
+        assertEquals(5.0 + Deck.SEARCH_TICK_SECONDS, deck.positionSec, 1e-9)
+        deck.search(-3)
+        assertEquals(5.0 - 2 * Deck.SEARCH_TICK_SECONDS, deck.positionSec, 1e-9)
+    }
+
+    @Test
+    fun `shift search on a playing deck is a fast bend, not a jump`() {
+        deck.togglePlay()
+        play(0.5)
+        val before = deck.positionSec
+        val blocks = (0.02 * Deck.SAMPLE_RATE / 256).toInt()
+        repeat(10) {
+            deck.search(5)
+            play(0.02)
+        }
+        val normal = 10.0 * blocks * 256 / Deck.SAMPLE_RATE
+        assertTrue(
+            "a fast search runs well ahead of normal speed",
+            deck.positionSec - before > normal * 1.3
+        )
+    }
+
+    @Test
     fun `jog bend nudges a playing deck and steps a paused one`() {
         deck.bend(4)
         assertEquals(4 * Deck.JOG_TICK_SECONDS, deck.positionSec, 1e-9)
@@ -521,11 +565,13 @@ class DeckTest {
         deck.togglePlay()
         play(1.0)
         val before = deck.positionSec
+        val blocks = (0.05 * Deck.SAMPLE_RATE / 256).toInt()
         repeat(20) {
             deck.bend(5)
             play(0.05)
         }
-        assertTrue("bending forward runs ahead of normal speed", deck.positionSec - before > 1.02)
+        val normal = 20.0 * blocks * 256 / Deck.SAMPLE_RATE
+        assertTrue("bending forward runs ahead of normal speed", deck.positionSec - before > normal * 1.02)
     }
 
     @Test

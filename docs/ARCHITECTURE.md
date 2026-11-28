@@ -193,9 +193,15 @@ the same reason.
 ## Deck
 
 - **Transport**: play/pause, CDJ cue (set, preview while held, return).
-- **Speed** = tempo fader × sync factor × (1 + nudge + jog bend). While
-  scratching, the cursor instead follows the pending jog/finger movement,
-  spread over a few blocks.
+- **Speed** = tempo fader × sync factor × (1 + nudge + jog bend + search
+  bend). While scratching, the cursor instead follows the pending jog/finger
+  movement, spread over a few blocks.
+- **Jog**: the platter (CC `0x22`) scratches, and its first tick starts the
+  scratch itself; the side ring bends while playing and steps the playhead
+  2.5 ms per tick when paused. SHIFT + jog searches 20 ms per tick when
+  paused and is a fast temporary bend while playing, not a jump per tick.
+  Releasing a scratch applies the remaining travel at once, so the playhead
+  lands where the hand stopped instead of a few ms behind it.
 - **Keylock** (WSOLA): the cursor still moves at that speed, but the audio is
   read in grains at the track's own pitch: a new grain every 70 ms, started
   at the cursor and shifted by up to 12 ms to where its waveform best
@@ -225,7 +231,9 @@ the same reason.
   slip cursor that keeps advancing; releasing the pad jumps to it.
 - **Scratch**: an alpha-beta filter follows the platter's speed and takes up
   part of the remaining travel each block, so the sound does not trail a
-  steady hand while the jog's coarse ticks stay smoothed.
+  steady hand while the jog's coarse ticks stay smoothed. Its gains come from
+  time constants, so a change of block size or output rate keeps the feel;
+  release flushes the remaining travel to the hand's exact position.
 - **Pads**: `padDown(mode, pad, shift)` / `padUp(mode, pad)` implement every
   mode. The touch UI passes the deck's selected mode; the controller passes
   the mode encoded in the pad note.

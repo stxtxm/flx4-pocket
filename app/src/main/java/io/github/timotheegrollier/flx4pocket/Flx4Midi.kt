@@ -155,6 +155,10 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
                 // "Track loaded" jog illumination doubles as a connection hello.
                 send(0x90 or MidiMap.CH_LOADED, 0x00, 0x7F)
                 send(0x90 or MidiMap.CH_LOADED, 0x01, 0x7F)
+                // Vinyl mode ON on both decks: the platter sends CC 0x22 (scratch) instead of
+                // 0x23 (bend). The unit defaults to ON, but another app may have left it off.
+                send(0x90, MidiMap.NOTE_VINYL_MODE, 0x7F)
+                send(0x91, MidiMap.NOTE_VINYL_MODE, 0x7F)
                 handler.removeCallbacks(keepAlive)
                 keepAlive.run()
                 listener.onMidiStatus(nameOf(info))

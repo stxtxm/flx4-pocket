@@ -1,6 +1,7 @@
 package io.github.timotheegrollier.flx4pocket
 
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -149,6 +150,7 @@ class Deck(val index: Int) {
     private var cursor = 0.0 // source frames
     private var tempoNormalized = 0.0
     private var jogBend = 0.0
+    private var searchBend = 0.0 // SHIFT + jog: a much faster, temporary speed offset
     private var scratchPending = 0.0 // source frames still to travel
     private var scratchRate = 0.0 // the platter's speed as followed so far, in source frames per block
     private var rolling = false
@@ -253,6 +255,8 @@ class Deck(val index: Int) {
         scratching = false
         scratchPending = 0.0
         scratchRate = 0.0
+        jogBend = 0.0
+        searchBend = 0.0
         cuePreview = false
         heldFxPad = -1
         padFx.enabled = false
@@ -364,36 +368,73 @@ class Deck(val index: Int) {
     fun bend(ticks: Int) {
         if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
         if (playing) {
-            // Decaying by 20 % per block, 0.045 shifts the track about 1 ms per tick, half of it within 20 ms.
-            jogBend = (jogBend + ticks * 0.045).coerceIn(-0.5, 0.5)
+            // About 1 ms of travel per tick at 128 frames, half of it within 20 ms; the time
+            // constant keeps that feel when the mixer's block size changes.
+            jogBend = (jogBend + ticks * JOG_BEND_PER_TICK).coerceIn(-JOG_BEND_MAX, JOG_BEND_MAX)
         } else {
+            // Paused: the platter moves the playhead itself, 2.5 ms per tick.
             seekToInternal(positionSec + ticks * JOG_TICK_SECONDS)
         }
     }
 
+    /**
+     * SHIFT + jog. Paused, it steps the playhead 20 ms per tick (fine enough to place a kick,
+     * ten times faster than the plain jog); playing, it is a fast temporary pitch bend, as on
+     * rekordbox, not a series of 0.2 s jumps.
+     */
+    @Synchronized
+    fun search(ticks: Int) {
+        if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
+        if (!playing) {
+            seekToInternal(positionSec + ticks * SEARCH_TICK_SECONDS)
+            return
+        }
+        searchBend = (searchBend + ticks * SEARCH_BEND_PER_TICK).coerceIn(-SEARCH_BEND_MAX, SEARCH_BEND_MAX)
+    }
+
     @Synchronized
     fun scratchBegin() {
-        if (source == null || adjusting) return
+        if (source == null || adjusting || scratching) return
         scratching = true
         scratchPending = 0.0
         scratchRate = 0.0
+        jogBend = 0.0
+        searchBend = 0.0
     }
 
-    /** Moves the "record" by [seconds] of track time; the audio follows within a few ms. */
+    /**
+     * Moves the "record" by [seconds] of track time; the audio follows within a few ms.
+     * A top-jog tick starts the scratch itself, so a touch note that arrives after the first
+     * tick cannot turn that first movement into a pitch bend or lose it.
+     */
     @Synchronized
     fun scratchMove(seconds: Double) {
         val src = source ?: return
         // While a loop point is selected, a drag on the waveform moves it with the finger.
         if (adjusting) return adjustLoop(-seconds)
-        if (!scratching) {
-            seekToInternal(positionSec + seconds)
-            return
-        }
+        if (!scratching) scratchBegin()
+        if (!scratching) return
         scratchPending += seconds * src.sampleRate
     }
 
+    /**
+     * Ends the scratch where the hand left the platter, not where the smoothed audio had
+     * caught up: the remaining travel is applied at once, crossfaded when the deck is playing.
+     * Without this a release left the playhead 1 to 4 ms behind, enough to miss a kick.
+     */
     @Synchronized
     fun scratchEnd() {
+        val src = source
+        if (src != null && scratchPending != 0.0) {
+            val rate = src.sampleRate.toDouble()
+            val lastFrame = if (durationSec > 0.0) durationSec * rate else Double.MAX_VALUE
+            val target = (cursor + scratchPending).coerceIn(0.0, lastFrame)
+            if (playing && target != cursor) {
+                if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, JUMP_FADE)
+            }
+            cursor = target
+            positionSec = cursor / rate
+        }
         scratching = false
         scratchPending = 0.0
         scratchRate = 0.0
@@ -463,6 +504,7 @@ class Deck(val index: Int) {
         followTempo(master)
         syncEnabled = true
         jogBend = 0.0 // a push just before SYNC must not be kept as a nudge
+        searchBend = 0.0
         nudge = 0.0 // neither must a held tempo-nudge button from just before SYNC
         // Q on SYNC snaps the deck onto its own grid before phase is locked to the master.
         if (quantize) seekToInternal(snap(positionSec))
@@ -494,6 +536,7 @@ class Deck(val index: Int) {
         setTempoNormalized((tempoRate - 1.0) / tempoRange)
         nudge = 0.0
         jogBend = 0.0
+        searchBend = 0.0
     }
 
     private fun releaseSyncInternal() {
@@ -789,6 +832,7 @@ class Deck(val index: Int) {
             java.util.Arrays.fill(outR, 0, frames, 0f)
             speed = 0.0
             jogBend = 0.0
+            searchBend = 0.0
             stretching = false
             tailLeft = 0
             renderFx(outL, outR, frames) // let echo and reverb tails ring out
@@ -807,7 +851,7 @@ class Deck(val index: Int) {
                 // A jog, a scratch or a loop in the DJ's hands keeps its own speed and place: the
                 // beat comes back by itself once it is released.
                 val holding = cuePreview || scratching || nudge != 0.0 || abs(jogBend) > 1e-3 ||
-                    loopActive || rolling
+                    abs(searchBend) > 1e-3 || loopActive || rolling
                 val alignBeats = if (quantize) 0.0 else ALIGN_BEATS
                 if (!holding && abs(error) > alignBeats) {
                     // Too far to bring back with the tempo: onto the master's beat at once,
@@ -825,17 +869,23 @@ class Deck(val index: Int) {
             } else {
                 syncFactor
             }
-            jogBend *= 0.8
-            ratio * tempoRate * sync * (1.0 + nudge + jogBend)
+            // Time constants, not per-block gains: the feel stays the same if the mixer's block
+            // size or output rate changes. The bend keeps the 256-frame 0.8 it was tuned with.
+            val blockSec = frames.toDouble() / outputRate
+            val bendDecay = exp(-blockSec / JOG_BEND_TAU)
+            jogBend *= bendDecay
+            searchBend *= bendDecay
+            ratio * tempoRate * sync * (1.0 + nudge + jogBend + searchBend)
         } else {
             0.0
         }
         val step = if (scratching) {
             // Follow the platter's speed and take up part of what is left to travel: at a steady
             // speed the sound no longer trails the hand, and the jog's coarse ticks stay smoothed.
+            val blockSec = frames.toDouble() / outputRate
             val behind = scratchPending - scratchRate
-            val move = scratchRate + SCRATCH_CATCH_UP * behind
-            scratchRate += SCRATCH_FOLLOW * behind
+            val move = scratchRate + (1.0 - exp(-blockSec / SCRATCH_CATCH_TAU)) * behind
+            scratchRate += (1.0 - exp(-blockSec / SCRATCH_FOLLOW_TAU)) * behind
             scratchPending -= move
             move / frames
         } else {
@@ -1144,15 +1194,31 @@ class Deck(val index: Int) {
         private const val GRAIN_OVERLAP = 512
         private const val GRAIN_SEEK = 512
 
-        // Scratch tracking (an alpha-beta filter): the share of the remaining travel taken per
-        // block, and how fast the followed speed adapts. Simulated with jog reports every 1 to
-        // 8 ms: at a steady speed the sound trails the platter by 2 to 5 ms instead of 10 to 14;
-        // strokes of 2 to 10 per second travel within 5 % of the hand (the plain 0.4 it replaces
-        // fell 7 to 17 % short); a dead stop is overshot by under 5 ms; a slow drag is a little
-        // rougher (speed ripple 27 % instead of 21 % at a third of normal speed). shortcut: tuned
-        // by simulation, not by ear on the FLX4.
-        private const val SCRATCH_CATCH_UP = 0.5
-        private const val SCRATCH_FOLLOW = 0.05
+        // Scratch tracking (an alpha-beta filter): the time constant of the remaining travel
+        // taken each block, and of how fast the followed speed adapts. At 128 frames / 48 kHz
+        // these give the 0.5 / 0.05 per-block gains the filter was tuned with: at a steady speed
+        // the sound trails the platter by 1 to 2 ms; strokes of 2 to 10 per second travel within
+        // 5 % of the hand; a dead stop is overshot by under 5 ms; a slow drag is a little
+        // rougher. Shortcut: tuned by simulation, not by ear on the FLX4.
+        private const val SCRATCH_CATCH_TAU = 0.004
+        private const val SCRATCH_FOLLOW_TAU = 0.055
+
+        /**
+         * Jog bend decay: 26 ms, the 0.8 per block the bend was tuned with at 256 frames.
+         * 0.7.6 halved the block size, which had silently halved the nudge per tick; the time
+         * constant keeps the pre-0.7.6 strength at any block size.
+         */
+        private const val JOG_BEND_TAU = 0.026
+        private const val JOG_BEND_PER_TICK = 0.045
+        private const val JOG_BEND_MAX = 0.5
+
+        /**
+         * SHIFT + jog: 20 ms of track per tick when paused (one turn searches 14.4 s, ten times
+         * faster than the plain jog); playing, a fast bend that reaches 3x speed on a quick turn.
+         */
+        const val SEARCH_TICK_SECONDS = 0.02
+        private const val SEARCH_BEND_PER_TICK = 0.2
+        private const val SEARCH_BEND_MAX = 2.0
 
         /** Crossfade on a jump (hot cue, loop, seek): 3 ms, enough to avoid a click. */
         private const val JUMP_FADE = 128

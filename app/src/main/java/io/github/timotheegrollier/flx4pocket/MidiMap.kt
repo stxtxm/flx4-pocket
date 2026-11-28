@@ -41,6 +41,7 @@ object MidiMap {
     const val NOTE_TAP = 0x68 // SHIFT + headphones CUE
     const val NOTE_JOG_TOUCH = 0x36
     const val NOTE_JOG_SHIFT_TOUCH = 0x67
+    const val NOTE_VINYL_MODE = 0x17 // output: 0x7F = vinyl (scratch), 0x00 = CDJ (bend)
 
     // Pad mode buttons (channel 0 / 1).
     const val NOTE_HOT_CUE_MODE = 0x1B
