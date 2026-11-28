@@ -41,8 +41,10 @@ drive it with an in-memory source.
 ## Audio engine
 
 `AudioEngine` owns one `AudioTrack` and one high-priority thread that mixes
-128-frame blocks (2.9 ms at 44.1 kHz, 2.7 ms at 48 kHz). Both decks render into
-the same block, so there is no second player clock to drift against.
+64-frame blocks (1.4 ms at 44.1 kHz, 1.3 ms at 48 kHz). Both decks render into
+the same block, so there is no second player clock to drift against. The
+buffer and its safety margins are unchanged from the 128-frame version: only
+the granularity at which a control order reaches the audio is tighter.
 
 **Output rate.** Android gives a stream its low-latency ("fast") path only
 when it runs at the rate the output is mixed at; a 44.1 kHz stream on a
@@ -54,7 +56,9 @@ when the stream is on its output). Left alone, Android mixes a USB output at
 the highest rate the interface offers, 48 kHz on the FLX4; from Android 14
 the engine first asks for a 44.1 kHz mixer there
 (`setPreferredMixerAttributes`), so that 44.1 kHz tracks reach the controller
-without being resampled at all. The decks, the effects and the limiter are
+without being resampled at all. A stream that misses the fast path in float is
+retried in PCM 16-bit at the same rate, since some outputs only give that path
+to 16-bit. The decks, the effects and the limiter are
 told the rate (`Deck.setOutputRate`) while the output is stopped. The status
 line shows the rate, `fast` when the path was granted, and the delay Android
 reports. A four-channel stream that misses the fast path where a stereo one
@@ -62,12 +66,14 @@ gets it is on an output Android mixes in stereo, which drops channels 3-4
 anyway: the engine then plays stereo.
 
 **Buffer.** On USB the stream starts on two bursts of buffer (2 x 5 ms, AOSP's
-USB period, rounded to 16 frames), elsewhere on two blocks; it grows by one block after an
-underrun (up to twelve, same total as 256 x 6) and gives one back after 10 s without an underrun, while
-no deck plays and never below its starting size. Two-burst start + smaller blocks + lower CPU is safer than 0.7.4's one-burst start. A size
-that underruns again once reached that way is not tried again. Every 64
-blocks the engine sets the size again, since a track Android re-creates comes
-back on its whole capacity.
+USB period, rounded to 16 frames), elsewhere on 256 frames; it grows by one 64-frame
+block after an underrun (up to twenty-four, the same total as 256 x 6) and gives one
+back after 10 s without an underrun between tracks, or 30 s while a deck plays. It never
+goes below the size it started on, and a size that underruns again is pinned as
+a floor, so a past glitch does not leave the buffer inflated for the rest of the
+set. Two-burst start + smaller blocks + lower CPU is safer than 0.7.4's
+one-burst start. Every 128 blocks the engine sets the size again, since a track
+Android re-creates comes back on its whole capacity.
 
 **Controller input.** MIDI bytes are decoded on the MIDI port's own reader
 thread, raised to audio priority. What changes the sound (knobs and faders

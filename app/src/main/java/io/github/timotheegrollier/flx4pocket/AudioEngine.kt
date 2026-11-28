@@ -434,6 +434,7 @@ class AudioEngine(context: Context) {
         var shrunk = false
         var calm = 0
         val calmBlocks = rate * SHRINK_AFTER_S / BLOCK
+        val playCalmBlocks = rate * PLAY_SHRINK_AFTER_S / BLOCK
         val stamp = AudioTimestamp()
         var framesWritten = 0L
         latencyMs = 0
@@ -575,14 +576,18 @@ class AudioEngine(context: Context) {
                     bufferFrames = out.setBufferSizeInFrames(grown).takeIf { it > 0 } ?: bufferFrames
                     Log.w(TAG, "Underrun: buffer grown to $bufferFrames frames")
                 }
-            } else if (++calm >= calmBlocks && bufferFrames > floorFrames && !deckA.playing && !deckB.playing) {
-                // Only between tracks: if the smaller size fails again, it fails in silence, never on air.
+            } else if (++calm >= calmBlocks && bufferFrames > floorFrames &&
+                (!deckA.playing && !deckB.playing || calm >= playCalmBlocks)
+            ) {
+                // Give back one block after a clean stretch. Between tracks it is safe after 10 s;
+                // on air we wait 30 s, and an underrun immediately restores the old size and pins it
+                // as the floor, so this can only recover buffer a past glitch left behind.
                 calm = 0
                 shrunk = true
                 bufferFrames = out.setBufferSizeInFrames(maxOf(floorFrames, bufferFrames - BLOCK)).takeIf { it > 0 } ?: bufferFrames
-                Log.i(TAG, "Quiet: buffer back down to $bufferFrames frames")
+                Log.i(TAG, "Calm: buffer back down to $bufferFrames frames")
             }
-            if (framesWritten % (BLOCK * 64) == 0L) {
+            if (framesWritten % (BLOCK * 128) == 0L) {
                 // A track Android re-creates (the output reopened under it) comes back on its whole capacity.
                 if (out.bufferSizeInFrames != bufferFrames) {
                     bufferFrames = out.setBufferSizeInFrames(bufferFrames).takeIf { it > 0 } ?: bufferFrames
@@ -602,10 +607,10 @@ class AudioEngine(context: Context) {
         const val FX_DECK_A = 0
         const val FX_DECK_B = 1
         const val FX_MASTER = 2
-        private const val BLOCK = 128
+        private const val BLOCK = 64
 
         /** Blocks of buffer the mixer may grow to after underruns. Kept the same total as BLOCK = 256 x 6. */
-        private const val MAX_BUFFER_BLOCKS = 12
+        private const val MAX_BUFFER_BLOCKS = 24
 
         /**
          * Buffer the stream starts on. USB: two of the bursts Android's USB output pulls at a time (a 5 ms
@@ -615,13 +620,17 @@ class AudioEngine(context: Context) {
          * time underruns once, and the buffer then grows by a block as before.
          */
         private fun startFrames(rate: Int, target: AudioDeviceInfo?) =
-            if (target != null && isUsbSink(target)) 2 * ((rate / 200 + 15) and 15.inv()) else 2 * BLOCK
+            if (target != null && isUsbSink(target)) 2 * ((rate / 200 + 15) and 15.inv())
+            else max(256, 2 * BLOCK) // one burst of the phone's own output is not a safe guess
 
         /** What mixing a block should take: about 0.3 ms at full clock, so 1 ms leaves most of a block spare. */
         private const val HINT_TARGET_NS = 1_000_000L
 
         /** Seconds without an underrun before the buffer gives a block back. */
         private const val SHRINK_AFTER_S = 10
+
+        /** Same, while a deck is on air: a probe that fails leaves the floor where it was. */
+        private const val PLAY_SHRINK_AFTER_S = 30
 
         /**
          * How fast the meters fall after a peak. It used to be about 160 dB/s: between two

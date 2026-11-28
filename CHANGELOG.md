@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.9
+
+Responsiveness and latency without giving up dropout safety.
+
+### Changed
+
+- **64-frame render blocks** (was 128), with the same total buffer capacity and the same two-burst
+  USB / 256-frame other-output starting sizes: a jog, CUE or PLAY order reaches the audio up to
+  1.4 ms sooner.
+- **Buffer recovery on air:** after an underrun the buffer no longer stays inflated until the deck
+  stops. It gives one block back after 30 s clean while playing (10 s between tracks), and an
+  underrun immediately restores the previous size and pins it as a floor, so a size that glitches
+  is never tried again.
+
+### Fixed
+
+- **Fast path on 16-bit-only outputs:** the USB mixer is asked for the music rate in float, then
+  retried in PCM 16-bit when only that encoding gets Android's low-latency path (see 0.7.8).
+
 ## 0.7.8
 
 Precise jog cueing: the playhead lands where the hand stops, and SHIFT + jog is a real search.
