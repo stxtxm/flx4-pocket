@@ -605,6 +605,21 @@ class DeckTest {
     }
 
     @Test
+    fun `SYNC on a parked master aligns the kick once, then only follows tempo`() {
+        val master = master(126.0, anchor = 0.1) // stopped, parked off the deck's beat
+        deck.seekTo(4.0) // on its own grid, but off the master's phase
+        deck.togglePlay()
+        assertTrue(deck.engageSync(master))
+        assertEquals(
+            "the kick is aligned at the press even though the master is stopped",
+            0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-6
+        )
+        val after = deck.positionSec
+        together(0.02, master)
+        assertTrue("the stopped master does not snap the deck every block", deck.positionSec > after)
+    }
+
+    @Test
     fun `a synced loop keeps its first kick on the master's beat`() {
         val master = master(126.0, anchor = 0.1)
         master.togglePlay()
@@ -911,9 +926,13 @@ class DeckTest {
         w.complete = true
         deck.waveform = w
         deck.setGrid(120.0, 0.0, 2.0)
+        deck.seekTo(2.0)
+        deck.fourBeatLoopOrExit() // the loop was made on the old grid
 
         deck.alignGridToKick()
         assertEquals("the grid moves half a beat onto the kick", 0.25, deck.grid.anchorSec, 1e-9)
+        assertEquals("and the loop moves with it", 2.25, deck.loopInSec, 1e-9)
+        assertEquals(4.25, deck.loopOutSec, 1e-9)
         deck.alignGridToKick()
         assertEquals("one grid is only checked once", 0.25, deck.grid.anchorSec, 1e-9)
     }

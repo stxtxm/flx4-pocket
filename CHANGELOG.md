@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.1
+
+Three gaps reported on real sets: a parked master, the click at the press, and a loop losing phase.
+
+### Fixed
+
+- **Parked master:** `engageSync` now aligns the follower once to the master's standing grid phase.
+  `render` still only holds phase while the master plays, so a static deck cannot snap the follower
+  every block.
+- **Sync click:** the alignment and its initial snap use a 512-frame crossfade (about 12 ms) instead
+  of the 128-frame one used for cue jumps and loop seams.
+- **Grid correction with a loop:** moving a grid (half-beat kick correction or waveform phase lock)
+  now moves its grid-derived IN/OUT points too. Without this, each loop wrap put the playhead back
+  on the old phase and undid the lock, heard as a half-beat offset.
+
 ## 0.8.0
 
 Kick-accurate beat sync: the last milliseconds are taken from the music, not from the grid rounding.

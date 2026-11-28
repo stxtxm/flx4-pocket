@@ -234,7 +234,10 @@ the same reason.
   `phaseLockToKick` then cross-correlates the low-band attacks around both
   playheads and moves the follower's grid by the residual few milliseconds,
   within a quarter beat, so the kick that is heard is the one that is locked.
-  SYNC off folds the factor into the deck's
+  `moveGrid` carries the loop points with an anchor correction, so a wrap does
+  not put the deck back on the old phase. The initial snap and the running
+  correction crossfade over 12 ms; a parked master gives one alignment at the
+  press and then only drives the tempo. SYNC off folds the factor into the deck's
   own tempo, so nothing jumps, and
   `tempoPosition` is where a fader must sit for that speed: the FLX4 tempo
   fader, ignored while synced, takes over there (soft takeover). The first

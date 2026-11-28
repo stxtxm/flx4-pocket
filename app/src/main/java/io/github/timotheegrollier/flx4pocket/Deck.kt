@@ -461,6 +461,14 @@ class Deck(val index: Int) {
         gridConfidence = confidence
     }
 
+    /** Moves the grid and its grid-derived loop points together, so a wrap cannot undo the correction. */
+    private fun moveGrid(delta: Double) {
+        grid = grid.copy(anchorSec = grid.anchorSec + delta)
+        if (loopInSec >= 0.0) loopInSec += delta
+        if (loopOutSec >= 0.0) loopOutSec += delta
+        gridPhaseChecked = grid.anchorSec
+    }
+
     /**
      * A short analysis window can put the grid on the offbeat: hats or a syncopated bass win
      * over the kick. The low band of the waveform says which half of the beat really carries
@@ -501,10 +509,7 @@ class Deck(val index: Int) {
             offBeat += energy(at + beat * 0.5)
             count++
         }
-        if (count >= 8 && offBeat > onBeat * 1.25 && offBeat > 8.0) {
-            grid = g.copy(anchorSec = g.anchorSec + beat * 0.5)
-            gridPhaseChecked = grid.anchorSec
-        }
+        if (count >= 8 && offBeat > onBeat * 1.25 && offBeat > 8.0) moveGrid(beat * 0.5)
     }
 
     /**
@@ -569,10 +574,7 @@ class Deck(val index: Int) {
         // The deck's kick sits at i, the master's at i + s: a positive s means the master's
         // drum is later, so the deck must be moved forward by -s points to meet it.
         val seconds = -shift / pps
-        if (abs(seconds) <= beat * 0.25) {
-            grid = grid.copy(anchorSec = grid.anchorSec + seconds)
-            gridPhaseChecked = grid.anchorSec
-        }
+        if (abs(seconds) <= beat * 0.25) moveGrid(seconds)
     }
 
     /**
@@ -616,8 +618,29 @@ class Deck(val index: Int) {
         return if (snapped < 0.0) snapped + beat else snapped // in a lead-in: the first beat, not a time before the track
     }
 
+    /** Aligns this deck's beat on [master]'s once, with a longer crossfade than a simple seek. */
+    private fun alignToMasterPhase(master: Deck, fade: Int) {
+        val src = source ?: return
+        if (!grid.valid || !master.grid.valid) return
+        val rate = src.sampleRate.toDouble()
+        val shift = beatShift(master) * rate
+        val before = cursor
+        if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, fade)
+        cursor += shift
+        if (loopActive && loopOutSec > loopInSec &&
+            before >= loopInSec * rate && before < loopOutSec * rate
+        ) {
+            val start = loopInSec * rate
+            val length = (loopOutSec - loopInSec) * rate
+            while (cursor < start) cursor += length
+            while (cursor >= start + length) cursor -= length
+        }
+        positionSec = cursor / rate
+        if (!src.hasFrame(cursor)) src.seek(positionSec)
+    }
+
     /**
-     * SYNC: this deck takes [master]'s tempo, keeps it as the master's tempo moves, and stays
+     * SYNC: this deck takes [master]'s tempo, keeps it as the master's speed moves, and stays
      * on its beats (see [render]): from here it is locked, whether it plays, starts, is cued or
      * is jumped, as on rekordbox. A jog or a scratch is followed while it is held, and the deck
      * is back on the beat once it is released.
@@ -651,8 +674,11 @@ class Deck(val index: Int) {
                     if (positionSec >= end) seekToInternal(start + (positionSec - start) % (end - start))
                 }
             }
-            seekToInternal(snap(positionSec))
+            seekToInternal(snap(positionSec), SYNC_FADE)
         }
+        // A stopped master has no moving beat to lock onto: align once to the phase it is parked
+        // on, then follow its tempo only. Snapping every block to a static deck would glitch.
+        if (!master.playing) alignToMasterPhase(master, SYNC_FADE)
         return true
     }
 
@@ -1009,7 +1035,7 @@ class Deck(val index: Int) {
                     // crossfaded like any jump. Closer than that the tempo holds it, without a click.
                     // With Q, no 2 % soft-correction deadband: land on the kick itself.
                     val shift = beatShift(syncMaster) * rate
-                    if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, JUMP_FADE)
+                    if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, SYNC_FADE)
                     val before = cursor
                     cursor += shift
                     // A half-beat correction can cross a loop point. Wrap back into the loop so the
@@ -1152,7 +1178,7 @@ class Deck(val index: Int) {
         padFx.process(outL, outR, frames, bpm, beatPosition)
     }
 
-    private fun seekToInternal(seconds: Double) {
+    private fun seekToInternal(seconds: Double, fade: Int = JUMP_FADE) {
         val src = source ?: return
         val clamped = seconds.coerceIn(0.0, max(0.0, durationSec))
         // A jump past the loop (hot cue, needle, search) leaves it: it would fall straight back in.
@@ -1160,7 +1186,7 @@ class Deck(val index: Int) {
         if (playing || scratching) {
             // Fade the old position out over a few ms rather than cutting it. A grain
             // already fading out finishes first, then the next grain starts at the target.
-            if (stretching) landOnCursor() else startTail(cursor, JUMP_FADE)
+            if (stretching) landOnCursor() else startTail(cursor, fade)
         }
         cursor = clamped * src.sampleRate
         positionSec = clamped
@@ -1377,6 +1403,9 @@ class Deck(val index: Int) {
 
         /** Crossfade on a jump (hot cue, loop, seek): 3 ms, enough to avoid a click. */
         private const val JUMP_FADE = 128
+
+        /** A beat alignment moves much further than a cue jump: crossfade long enough not to click. */
+        private const val SYNC_FADE = 512
 
         /**
          * Beats a synced deck may be off the master's beat before it lands on it: 2 % of a beat

@@ -1,20 +1,18 @@
-FLX4 Pocket 0.8.0
+FLX4 Pocket 0.8.1
 
-Beat sync now aligns the kicks you actually hear, not only the beat grids:
+SYNC : les trois cas que tu as décrits sont traités :
 
-- On SYNC, the low-band attacks of both waveforms are cross-correlated around the two playheads.
-  The few milliseconds the analyser missed are added to the grid, so the kick no longer needs a
-  manual nudge after SYNC. A flat or noisy correlation is ignored, and the correction is capped at
-  a quarter beat.
-- Grids placed on a hi-hat by the analyser are still moved a half beat onto the drum, and Q snaps
-  an offbeat loop to whole beats.
-- A settled loop stays phase-locked to the master through its wraps; holding a loop point with the
-  jog still suspends the lock.
+- **Master à l'arrêt ou au cue** : le deck synchronisé s'aligne une fois sur la phase où le master
+  est garé, puis suit seulement son tempo. Avant, sans master en lecture, la phase n'était jamais
+  alignée du tout.
+- **Saut au moment du pressing** : l'alignement utilise maintenant une fondue de ~12 ms au lieu de
+  3 ms (les cues et les boucles gardent leur fondue courte).
+- **Décalage d'un demi-temps avec une loop** : corriger la grille déplace aussi les points IN/OUT
+  qui en sont issus ; sinon la boucle retombait hors phase à chaque tour et défaisait le SYNC.
 
-Also in 0.7.9 :
+Rappel de 0.8.0 : verrouillage de phase sur l'attaque des graves des deux waveforms (correction de
+quelques ms, plafonnée à un quart de beat), grilles posées sur un charleston décalées d'un demi-beat,
+loop quantifiée avec Q.
 
-- 64-frame render blocks, with the same buffer capacity and dropout margins: control orders reach
-  the audio up to 1.4 ms sooner.
-- The buffer gives back a block after a clean stretch even while playing, and never goes back down
-  to a size that already caused a dropout.
-- Packets are retried in PCM 16-bit when a USB output only grants Android's fast path to 16-bit.
+Rappel de 0.7.9 : blocs de 64 frames, récupération du tampon après un underrun, chemin fast tenté
+en 16 bits.
