@@ -17,3 +17,14 @@ The mixer also opens on the controller's positions:
   at startup, before the FLX4 has answered.
 - The FLX4's first position report after connecting is adopted as-is, tempo faders included, so
   the app and the hardware agree without moving anything.
+
+- With a loop already playing, SYNC now aligns the loop's beats to the master: its first kick lands
+  on the master's kick and stays there as the loop wraps. Moving a loop point with the jog still
+  suspends the alignment, as on rekordbox.
+
+- Beat sync no longer locks onto the countertime when the analyser placed the grid on a hi-hat:
+  both decks' grids are checked against the kick band of the waveform at SYNC and moved by half a
+  beat when the drum is actually there. With Q on, an offbeat loop is also snapped to whole beats.
+
+- Latency: on an output that only gives Android's fast mixer to 16-bit streams, the app now tries
+  PCM 16-bit instead of falling back to the ~60 ms normal mixer.

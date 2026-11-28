@@ -251,22 +251,17 @@ class AudioEngine(context: Context) {
      * Opens and starts the stream at the output's own rate: Android only gives its low-latency
      * path (some 60 ms less) to a stream it does not have to resample. The rates an output may
      * run at are tried, the likeliest first, and the first one that gets that path is kept.
+     * Float is tried first; on devices whose fast mixer only takes 16-bit, the whole attempt is
+     * repeated in 16-bit before falling back to the output's own rate.
      */
     private fun openTrack(channels: Int, target: AudioDeviceInfo?): AudioTrack {
-        val musicRate = target != null && mixAtMusicRate(target, channels)
-        val likely = when {
-            musicRate -> Deck.SAMPLE_RATE
-            // Android runs a USB output at the highest rate the interface offers.
-            target != null -> target.sampleRates.filter { it in RATES }.maxOrNull()
-            else -> audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()?.takeIf { it in RATES }
-        } ?: RATES[0]
         var kept: AudioTrack? = null
         var failure: Exception? = null
 
-        /** Opens one rate; returns it only if Android granted the fast path. */
-        fun tryRate(rate: Int): AudioTrack? {
+        /** Opens one rate and encoding; returns it only if Android granted the fast path. */
+        fun tryRate(rate: Int, encoding: Int): AudioTrack? {
             val out = try {
-                buildTrack(channels, target, rate)
+                buildTrack(channels, target, rate, encoding)
             } catch (e: Exception) {
                 failure = e
                 return null
@@ -283,30 +278,39 @@ class AudioEngine(context: Context) {
             return null
         }
 
-        for (rate in listOf(likely) + RATES.filter { it != likely }) {
-            tryRate(rate)?.let {
-                kept?.release()
-                return it
+        fun tryRates(rates: List<Int>, encoding: Int): AudioTrack? {
+            for (rate in rates) {
+                tryRate(rate, encoding)?.let { fast ->
+                    kept?.release()
+                    return fast
+                }
             }
+            return null
         }
-        // Asking the USB mixer for 44.1 kHz is only worth it if the stream then gets the fast
-        // path. On an output that refuses it, the forced rate is worse than the default: the
-        // stream is resampled and misses the fast mixer. Put the default back and try again.
-        val usbTarget = target
-        if (musicRate && usbTarget != null) {
-            try {
-                audioManager.clearPreferredMixerAttributes(MEDIA, usbTarget)
-                Log.i(TAG, "44.1 kHz mixer took no fast path: back to the output's own rate")
+
+        var preferredSet = false
+        if (target != null && Build.VERSION.SDK_INT >= 34) {
+            // Ask the USB mixer for the music rate. Float keeps the full precision, but some
+            // outputs only give their fast mixer to 16-bit: try that too rather than losing
+            // ~60 ms through Android's normal mixer.
+            for (encoding in ENCODINGS) {
+                if (!mixAtMusicRate(target, channels, encoding)) continue
+                preferredSet = true
+                tryRates(listOf(Deck.SAMPLE_RATE) + RATES.filter { it != Deck.SAMPLE_RATE }, encoding)?.let { return it }
+            }
+            // The forced rate brought no fast path: put the output's own rate back and try again.
+            if (preferredSet) try {
+                audioManager.clearPreferredMixerAttributes(MEDIA, target)
+                Log.i(TAG, "No fast path at the music rate: back to the output's own rate")
             } catch (e: Exception) {
                 Log.w(TAG, "Cannot clear the preferred mixer rate", e)
             }
-            for (rate in RATES) {
-                tryRate(rate)?.let {
-                    kept?.release()
-                    return it
-                }
-            }
         }
+        val likely = if (target != null) target.sampleRates.filter { it in RATES }.maxOrNull()
+        else audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()?.takeIf { it in RATES }
+        val rates = listOf(likely ?: RATES[0]) + RATES.filter { it != likely }
+        tryRates(rates, AudioFormat.ENCODING_PCM_FLOAT)?.let { return it }
+        tryRates(rates, AudioFormat.ENCODING_PCM_16BIT)?.let { return it }
         return kept ?: throw failure ?: IllegalStateException("no output")
     }
 
@@ -315,12 +319,13 @@ class AudioEngine(context: Context) {
      * does) and resamples the music into it. From Android 14 an app may ask for that mixer to
      * run at the rate of the music instead: 44.1 kHz tracks then reach the output untouched.
      */
-    private fun mixAtMusicRate(target: AudioDeviceInfo, channels: Int): Boolean {
+    private fun mixAtMusicRate(target: AudioDeviceInfo, channels: Int, encoding: Int): Boolean {
         if (Build.VERSION.SDK_INT < 34 || !isUsbSink(target)) return false
         return try {
             val mixer = audioManager.getSupportedMixerAttributes(target).filter {
                 it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_DEFAULT &&
-                    it.format.sampleRate == Deck.SAMPLE_RATE && it.format.channelCount == channels
+                    it.format.sampleRate == Deck.SAMPLE_RATE && it.format.channelCount == channels &&
+                    it.format.encoding == encoding
             }.maxByOrNull { MIXER_ENCODINGS.indexOf(it.format.encoding) } ?: return false
             audioManager.setPreferredMixerAttributes(MEDIA, target, mixer)
         } catch (e: Exception) {
@@ -329,9 +334,10 @@ class AudioEngine(context: Context) {
         }
     }
 
-    private fun buildTrack(channels: Int, target: AudioDeviceInfo?, rate: Int): AudioTrack {
+    private fun buildTrack(channels: Int, target: AudioDeviceInfo?, rate: Int, encoding: Int): AudioTrack {
+        val bytes = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
         val format = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+            .setEncoding(encoding)
             .setSampleRate(rate)
             .apply {
                 // An index mask addresses the interface's outputs 1-4 directly,
@@ -345,14 +351,14 @@ class AudioEngine(context: Context) {
         // to grow after an underrun. (It was multiplied by the channel count twice, so a
         // four-channel output started on a buffer several times the minimum.)
         val channelMask = if (channels == 4) AudioFormat.CHANNEL_OUT_QUAD else AudioFormat.CHANNEL_OUT_STEREO
-        val minFrames = AudioTrack.getMinBufferSize(rate, channelMask, AudioFormat.ENCODING_PCM_FLOAT)
-            .takeIf { it > 0 }?.div(4 * channels) ?: startFrames(rate, target)
+        val minFrames = AudioTrack.getMinBufferSize(rate, channelMask, encoding)
+            .takeIf { it > 0 }?.div(bytes * channels) ?: startFrames(rate, target)
         val capacityFrames = max(minFrames, BLOCK * MAX_BUFFER_BLOCKS)
         val out = AudioTrack.Builder()
             .setAudioAttributes(if (target != null && isBluetoothSink(target)) BLUETOOTH else MEDIA)
             .setAudioFormat(format)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(capacityFrames * 4 * channels)
+            .setBufferSizeInBytes(capacityFrames * bytes * channels)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
         if (target != null && !out.setPreferredDevice(target)) {
@@ -394,6 +400,9 @@ class AudioEngine(context: Context) {
         val cueL = FloatArray(BLOCK)
         val cueR = FloatArray(BLOCK)
         val output = FloatArray(BLOCK * channels)
+        // A device that only grants its fast mixer to 16-bit uses an all-int path: convert once
+        // per block, after the limiter, instead of letting Android resample a float stream.
+        val pcm16 = if (out.audioFormat == AudioFormat.ENCODING_PCM_16BIT) ShortArray(BLOCK * channels) else null
         val deckA = decks[0]
         val deckB = decks[1]
         val rate = out.sampleRate
@@ -538,7 +547,14 @@ class AudioEngine(context: Context) {
 
             hint?.report(System.nanoTime() - began) // the mixing only: the write mostly waits
             val written = try {
-                out.write(output, 0, output.size, AudioTrack.WRITE_BLOCKING)
+                if (pcm16 != null) {
+                    for (i in output.indices) {
+                        pcm16[i] = (output[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    }
+                    out.write(pcm16, 0, pcm16.size, AudioTrack.WRITE_BLOCKING)
+                } else {
+                    out.write(output, 0, output.size, AudioTrack.WRITE_BLOCKING)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Audio write failed", e)
                 -1
@@ -615,6 +631,9 @@ class AudioEngine(context: Context) {
 
         /** Rates the engine runs at: what phones and USB sound cards mix at. */
         private val RATES = listOf(48000, 44100)
+
+        /** Stream encodings to try for a fast path: float keeps precision, 16-bit is universal. */
+        private val ENCODINGS = listOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)
 
         private val MEDIA = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)

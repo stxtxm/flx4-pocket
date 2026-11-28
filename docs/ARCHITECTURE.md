@@ -218,9 +218,14 @@ the same reason.
   SYNC press, PLAY, a seek, a cue jump, a grid analysed again, the master
   starting under it), it lands on the master's beat in its next block,
   crossfaded like any jump; under that, a correction of at most ±0.4 % holds
-  the phase without moving the playhead. A jog, a scratch, a loop or a beat
-  roll in the DJ's hands is left alone, and the beat comes back once it is
-  released. SYNC off folds the factor into the deck's
+  the phase without moving the playhead. A jog, a scratch, a beat roll or a
+  loop point held under the jog is left alone, and the beat comes back once
+  it is released. A settled loop is different: its points are on the grid, so
+  it is aligned like the rest of the deck and its first kick stays on the
+  master's kick as it wraps. Before locking, `alignGridToKick` compares the low
+  band of each waveform on the beat and half a beat later: an analysis grid
+  that sat on a hat is moved onto the kick instead of locking in countertime.
+  SYNC off folds the factor into the deck's
   own tempo, so nothing jumps, and
   `tempoPosition` is where a fader must sit for that speed: the FLX4 tempo
   fader, ignored while synced, takes over there (soft takeover). The first

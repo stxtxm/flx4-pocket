@@ -452,10 +452,59 @@ class Deck(val index: Int) {
         this.key = key
     }
 
+    /** Anchor the grid-phase check was run for, so one grid is only checked once. */
+    private var gridPhaseChecked = Double.NaN
+
     @Synchronized
     fun setGrid(bpm: Double, anchorSec: Double, confidence: Double) {
         grid = BeatGrid(bpm = bpm.coerceIn(0.0, 300.0), anchorSec = anchorSec)
         gridConfidence = confidence
+    }
+
+    /**
+     * A short analysis window can put the grid on the offbeat: hats or a syncopated bass win
+     * over the kick. The low band of the waveform says which half of the beat really carries
+     * the drum, so move the anchor by half a beat when it does. Once per grid, never after a
+     * manual TAP: the DJ's own tap is the phase.
+     */
+    @Synchronized
+    fun alignGridToKick() {
+        val g = grid
+        if (!g.valid || g.anchorSec == gridPhaseChecked) return
+        val w = waveform ?: return
+        val beat = g.secondsPerBeat()
+        val seconds = w.size / w.pointsPerSecond
+        val window = min(64, (seconds / beat).toInt())
+        if (w.size < 2 || window < 8) return
+        gridPhaseChecked = g.anchorSec
+
+        val radius = min(beat * 0.12, beat * 0.2)
+        fun energy(timeSec: Double): Double {
+            val center = (timeSec * w.pointsPerSecond).toInt()
+            val span = max(1, (radius * w.pointsPerSecond).toInt())
+            var sum = 0.0
+            var n = 0
+            for (i in max(0, center - span)..min(w.size - 1, center + span)) {
+                sum += (w.low[i].toInt() and 0xFF).toDouble()
+                n++
+            }
+            return if (n == 0) 0.0 else sum / n
+        }
+
+        var onBeat = 0.0
+        var offBeat = 0.0
+        var count = 0
+        for (k in 0 until window) {
+            val at = g.anchorSec + k * beat
+            if (at + beat * 0.5 + radius >= seconds) break
+            onBeat += energy(at)
+            offBeat += energy(at + beat * 0.5)
+            count++
+        }
+        if (count >= 8 && offBeat > onBeat * 1.25 && offBeat > 8.0) {
+            grid = g.copy(anchorSec = g.anchorSec + beat * 0.5)
+            gridPhaseChecked = grid.anchorSec
+        }
     }
 
     /**
@@ -469,10 +518,15 @@ class Deck(val index: Int) {
         val heard = positionSec - latencySec * speed // the taps follow the speaker, which lags the mixer
         val known = doubleArrayOf(1.0, 2.0, 0.5).map { grid.bpm * it }
             .firstOrNull { grid.valid && abs(it / tappedBpm - 1.0) < 0.04 }
-            ?: return setGrid(tappedBpm, heard, 2.0)
+        if (known == null) {
+            setGrid(tappedBpm, heard, 2.0)
+            gridPhaseChecked = grid.anchorSec // the DJ tapped the phase: never move it
+            return
+        }
         val beat = 60.0 / known
         val into = BeatGrid(known, grid.anchorSec).phase(heard)
         setGrid(known, if (into >= 0.25 && into < 0.75) grid.anchorSec + beat / 2.0 else grid.anchorSec, gridConfidence)
+        gridPhaseChecked = grid.anchorSec
     }
 
     fun phase(): Double = if (grid.valid) grid.phase(positionSec) else 0.0
@@ -503,6 +557,10 @@ class Deck(val index: Int) {
     @Synchronized
     fun engageSync(master: Deck): Boolean {
         if (!grid.valid || !master.grid.valid || source == null) return false
+        // Both decks must be on their kick, not on a hat the analyser caught: otherwise the
+        // phase lock would faithfully put the follower in the master's countertime.
+        alignGridToKick()
+        master.alignGridToKick()
         syncGrids = Double.NaN // choose the octave again
         followTempo(master)
         syncEnabled = true
@@ -510,7 +568,22 @@ class Deck(val index: Int) {
         searchBend = 0.0
         nudge = 0.0 // neither must a held tempo-nudge button from just before SYNC
         // Q on SYNC snaps the deck onto its own grid before phase is locked to the master.
-        if (quantize) seekToInternal(snap(positionSec))
+        if (quantize) {
+            // A loop made before the grid was known can sit offbeat: snap its points too, so its
+            // first kick is a beat on the grid the phase lock uses.
+            if (!rolling && loopActive && loopOutSec > loopInSec && grid.valid) {
+                val beat = grid.secondsPerBeat()
+                val start = grid.anchorSec + ((loopInSec - grid.anchorSec) / beat).roundToLong() * beat
+                val beats = max(1.0, ((loopOutSec - loopInSec) / beat).roundToLong().toDouble())
+                val end = start + beats * beat
+                if (start >= 0.0) {
+                    loopInSec = start
+                    loopOutSec = end
+                    if (positionSec >= end) seekToInternal(start + (positionSec - start) % (end - start))
+                }
+            }
+            seekToInternal(snap(positionSec))
+        }
         return true
     }
 
@@ -844,6 +917,10 @@ class Deck(val index: Int) {
 
         val rate = src.sampleRate.toDouble()
         val ratio = rate / outputRate
+        // Loop bounds are needed by both the sync jump and the seam below.
+        val wrap = rolling || loopActive
+        val wrapStart = if (rolling) rollStart else loopInSec * rate
+        val wrapLength = if (rolling) rollLength else (loopOutSec - loopInSec) * rate
         val playStep = if (playing) {
             val sync = if (syncEnabled && grid.valid && syncMaster != null && syncMaster.grid.valid && syncMaster.playing) {
                 // Follow the master's tempo as it moves, and stay on its beats: as on rekordbox a
@@ -851,10 +928,12 @@ class Deck(val index: Int) {
                 // needs no second press, and a grid analysed again is followed at once.
                 followTempo(syncMaster)
                 var error = BeatGrid.phaseError(beatError(syncMaster), 0.0)
-                // A jog, a scratch or a loop in the DJ's hands keeps its own speed and place: the
-                // beat comes back by itself once it is released.
+                // A jog, a scratch, a roll or a loop point being moved is in the DJ's hands: it
+                // keeps its own speed and place. A settled loop is different: rekordbox keeps it
+                // on the master's beat too, so it must still be aligned, or its first kick never
+                // lands on the master's.
                 val holding = cuePreview || scratching || nudge != 0.0 || abs(jogBend) > 1e-3 ||
-                    abs(searchBend) > 1e-3 || loopActive || rolling
+                    abs(searchBend) > 1e-3 || adjusting || rolling
                 val alignBeats = if (quantize) 0.0 else ALIGN_BEATS
                 if (!holding && abs(error) > alignBeats) {
                     // Too far to bring back with the tempo: onto the master's beat at once,
@@ -862,7 +941,14 @@ class Deck(val index: Int) {
                     // With Q, no 2 % soft-correction deadband: land on the kick itself.
                     val shift = beatShift(syncMaster) * rate
                     if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, JUMP_FADE)
+                    val before = cursor
                     cursor += shift
+                    // A half-beat correction can cross a loop point. Wrap back into the loop so the
+                    // deck keeps playing it; its points are on the grid, so the phase is unchanged.
+                    if (wrap && wrapLength > 0.0 && before >= wrapStart && before < wrapStart + wrapLength) {
+                        while (cursor < wrapStart) cursor += wrapLength
+                        while (cursor >= wrapStart + wrapLength) cursor -= wrapLength
+                    }
                     positionSec = cursor / rate
                     if (!src.hasFrame(cursor)) src.seek(positionSec)
                     error = 0.0
@@ -896,9 +982,6 @@ class Deck(val index: Int) {
         }
         speed = step / ratio
 
-        val wrap = rolling || loopActive
-        val wrapStart = if (rolling) rollStart else loopInSec * rate
-        val wrapLength = if (rolling) rollLength else (loopOutSec - loopInSec) * rate
         val durationFrames = durationSec * rate
 
         // Keylock: grains read at the track's own pitch while the playhead moves at `step`.

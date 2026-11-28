@@ -604,6 +604,49 @@ class DeckTest {
         assertFalse(deck.syncEnabled)
     }
 
+    @Test
+    fun `a synced loop keeps its first kick on the master's beat`() {
+        val master = master(126.0, anchor = 0.1)
+        master.togglePlay()
+        play(1.0, target = master)
+
+        deck.seekTo(2.0)
+        deck.fourBeatLoopOrExit() // 2.0 .. 4.0: the loop starts on the grid
+        deck.seekTo(2.3) // inside the loop, off the master's beat
+        deck.togglePlay()
+        assertTrue(deck.engageSync(master))
+
+        together(0.05, master)
+        assertEquals(
+            "the loop lands on the master's beat",
+            0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-6
+        )
+        together(2.0, master) // several wraps: an on-grid loop keeps the phase
+        assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-6)
+        assertTrue("the loop is still playing", deck.loopActive)
+    }
+
+    @Test
+    fun `a loop point held under the jog is not pulled back onto the master`() {
+        val master = master(126.0, anchor = 0.1)
+        master.togglePlay()
+        play(1.0, target = master)
+
+        deck.seekTo(2.0)
+        deck.fourBeatLoopOrExit()
+        deck.seekTo(2.3)
+        deck.togglePlay()
+        assertTrue(deck.engageSync(master))
+        deck.setLoopIn() // IN held: the jog, not the sync, owns the loop now
+        assertEquals(Deck.ADJUST_IN, deck.loopAdjust)
+
+        // Move the master's beat under the deck: a held point must not trigger a sync jump.
+        master.seekTo(master.positionSec + 0.25)
+        val was = deck.positionSec
+        together(0.01, master)
+        assertEquals("the playhead is not snapped while the point is held", was, deck.positionSec, 0.02)
+    }
+
     /** Both decks for [seconds], as the mixer renders them: the follower first, then its master. */
     private fun together(seconds: Double, master: Deck) = repeat((seconds * Deck.SAMPLE_RATE / 256).toInt().coerceAtLeast(1)) {
         deck.render(256, l, r, master)
@@ -806,6 +849,57 @@ class DeckTest {
         deck.seekTo(0.05)
         deck.setLoopIn()
         assertEquals(0.35, deck.loopInSec, 1e-9)
+    }
+
+    @Test
+    fun `SYNC with Q quantizes an offbeat loop onto the grid`() {
+        val master = master(126.0, anchor = 0.1)
+        deck.quantize = false
+        deck.seekTo(2.1)
+        deck.setLoopIn()
+        deck.seekTo(3.2)
+        deck.setLoopOut()
+        assertEquals(2.1, deck.loopInSec, 1e-9)
+
+        deck.quantize = true
+        deck.togglePlay()
+        assertTrue(deck.engageSync(master))
+        assertEquals("IN on the beat", 2.0, deck.loopInSec, 1e-9)
+        assertEquals("whole beats, so the loop's kick stays on the grid", 3.0, deck.loopOutSec, 1e-9)
+    }
+
+    @Test
+    fun `an offbeat grid is moved onto the kick before sync`() {
+        val pps = 100.0
+        val w = Waveform(pps, (30 * pps).toInt())
+        for (i in w.low.indices) {
+            val phase = (i / pps / 0.5) % 1.0 // kick every half beat: the analyser's anchor is offbeat
+            w.low[i] = (if (abs(phase - 0.5) < 0.08) 200 else 20).toByte()
+        }
+        w.size = w.low.size
+        w.complete = true
+        deck.waveform = w
+        deck.setGrid(120.0, 0.0, 2.0)
+
+        deck.alignGridToKick()
+        assertEquals("the grid moves half a beat onto the kick", 0.25, deck.grid.anchorSec, 1e-9)
+        deck.alignGridToKick()
+        assertEquals("one grid is only checked once", 0.25, deck.grid.anchorSec, 1e-9)
+    }
+
+    @Test
+    fun `a grid already on the kick is left alone`() {
+        val pps = 100.0
+        val w = Waveform(pps, (30 * pps).toInt())
+        for (i in w.low.indices) {
+            val phase = (i / pps / 0.5) % 1.0
+            w.low[i] = (if (phase < 0.08) 200 else 20).toByte()
+        }
+        w.size = w.low.size
+        deck.waveform = w
+        deck.setGrid(120.0, 0.0, 2.0)
+        deck.alignGridToKick()
+        assertEquals(0.0, deck.grid.anchorSec, 1e-9)
     }
 
     @Test

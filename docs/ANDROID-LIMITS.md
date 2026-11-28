@@ -128,8 +128,11 @@ different key under the same application id.
   the rate of the music. The status line ends with the result: the rate,
   `fast` when the path was granted, and the delay Android reports. Expected
   with the FLX4: `44.1 kHz fast` and 20 to 35 ms (70 to 100 ms without
-  `fast`). These figures come from reading Android's source, not from a
-  measurement on a Pixel 9a: if yours differ, they are what to report.
+  `fast`). The stream is opened in float first; on an output whose fast mixer
+  only takes 16-bit, the same rate is retried in PCM 16-bit before the app
+  gives up and lets Android resample. These figures come from reading Android's
+  source, not from a measurement on a Pixel 9a: if yours differ, they are what
+  to report.
 - What remains is outside an app without native code: Android's fast mixer,
   the USB link and the controller's converter (10 to 18 ms), the app's own two
   bursts of buffer on USB / two 128-frame blocks elsewhere (it grows by a block after an underrun and gives it back

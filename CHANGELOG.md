@@ -28,6 +28,17 @@ Precise jog cueing: the playhead lands where the hand stops, and SHIFT + jog is 
   physical position, tempo faders included; later moves keep the soft takeover, and a playing deck
   is not restarted at a new speed by a reconnection.
 
+### Fixed
+
+- **SYNC with an active loop:** a settled loop no longer blocks phase alignment. Its grid points
+  stay on the master's beat — the first kick of the loop lands on the master's kick and stays there
+  across wraps. Holding a loop point with the jog still keeps the deck in the DJ's hands.
+- **Countertime:** the analyser can place a grid on a hat instead of the kick. At SYNC both decks'
+  grids are compared with the low band of their waveform and moved half a beat when the drum is on
+  the other half; with Q on, an offbeat loop is snapped to whole beats at the same time.
+- **Latency:** when a USB output only grants the fast mixer to 16-bit streams, retry the stream in
+  PCM 16-bit rather than losing ~60 ms to Android's normal mixer. Float stays the first choice.
+
 ## 0.7.7
 
 Library browse cursor fix and a first, tighter `SYNC` + quantize pass.
