@@ -488,20 +488,57 @@ class MainActivityTest {
     }
 
     @Test
-    fun `the FLX4 tempo fader takes over without a jump`() {
+    fun `the tempo fader is adopted at connect, then takes over without a jump`() {
         val activity = launch().get()
         val deck = activity.engine.decks[0]
         val pitch = activity.findViewById<View>(R.id.deck_a).findViewById<TextView>(R.id.deck_pitch)
-        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f) // the hardware says +6 %, the deck plays at 0 %
+        activity.onMidiStatus("DDJ-FLX4 MIDI 1") // a fresh connection
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f) // its first report: the fader sits at +6 %
         refresh(activity)
-        assertEquals(1.0, deck.tempoRate, 1e-9)
-        assertEquals("move the fader up to take over", "▲+0.0%", pitch.text.toString())
+        assertEquals("the deck starts at the speed the hardware shows", 1.06, deck.tempoRate, 1e-5)
+        assertEquals("+6.0%", pitch.text.toString())
 
-        activity.onKnob(0, Flx4Knob.TEMPO, 0.5f) // reaches 0 %: from here it drives the tempo
+        deck.setTempoNormalized(0.0) // a touch-screen change moves the deck away from the fader
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.5f) // the fader reaches 0 %: from here it drives the tempo
         activity.onKnob(0, Flx4Knob.TEMPO, 0.4f)
         refresh(activity)
         assertEquals(1.02, deck.tempoRate, 1e-3)
         assertEquals("+2.0%", pitch.text.toString())
+    }
+
+    @Test
+    fun `the mixer opens where it was left, before the controller answers`() {
+        val activity = launch().get()
+        activity.onKnob(-1, Flx4Knob.CROSSFADER, 0.8f)
+        activity.onKnob(-1, Flx4Knob.MASTER_LEVEL, 0.6f)
+        activity.onKnob(-1, Flx4Knob.HEADPHONE_LEVEL, 0.4f)
+        activity.onKnob(-1, Flx4Knob.HEADPHONE_MIX, 0.3f)
+        activity.onKnob(0, Flx4Knob.VOLUME, 0.3f)
+        activity.onKnob(0, Flx4Knob.TRIM, 0.7f)
+        activity.onKnob(0, Flx4Knob.EQ_HIGH, 0.2f)
+        activity.onKnob(0, Flx4Knob.FILTER, 0.9f)
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f)
+        activity.onKnob(1, Flx4Knob.VOLUME, 0.4f)
+        activity.onKnob(1, Flx4Knob.FILTER, 0.1f)
+        controller?.pause()?.stop()?.destroy() // leaving writes the positions
+
+        val again = launch().get()
+        val engine = again.engine
+        assertEquals(0.8f, engine.crossfader, 1e-6f)
+        assertEquals(0.6f, engine.masterGain, 1e-6f)
+        assertEquals(0.4f, engine.headphoneGain, 1e-6f)
+        assertEquals(0.3f, engine.headphoneMix, 1e-6f)
+        assertEquals(0.3f, engine.decks[0].volume, 1e-6f)
+        assertEquals(0.7f, engine.decks[0].trim, 1e-6f)
+        assertEquals(0.2f, engine.decks[0].eqHigh, 1e-6f)
+        assertEquals(0.9f, engine.decks[0].filter, 1e-6f)
+        assertEquals("the tempo fader too", 1.06, engine.decks[0].tempoRate, 1e-5)
+        assertEquals(0.4f, engine.decks[1].volume, 1e-6f)
+        assertEquals(0.1f, engine.decks[1].filter, 1e-6f)
+
+        refresh(again)
+        assertEquals(0.8f, again.findViewById<FaderView>(R.id.mixer_crossfader).value, 1e-6f)
+        assertEquals(0.3f, again.findViewById<View>(R.id.channel_a).findViewById<FaderView>(R.id.ch_volume).value, 1e-6f)
     }
 
     @Test

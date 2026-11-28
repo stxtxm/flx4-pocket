@@ -356,6 +356,9 @@ class Deck(val index: Int) {
      */
     val tempoPosition: Double get() = if (tempoRange > 0.0) (tempoRate * syncFactor - 1.0) / tempoRange else 0.0
 
+    /** The tempo fader's own setting (-1..1), without the sync factor: what a restart restores. */
+    val tempoSetting: Double get() = tempoNormalized
+
     @Synchronized
     fun cycleTempoRange() {
         tempoRange = TEMPO_RANGES[(TEMPO_RANGES.indexOfFirst { it >= tempoRange - 1e-9 } + 1) % TEMPO_RANGES.size]

@@ -130,6 +130,48 @@ class Flx4DecoderTest {
     }
 
     @Test
+    fun `a full position dump after connecting reports every mixer control`() {
+        decoder.reset()
+        val dump = byteArrayOf(
+            0xB0.toByte(), 0x13, 0x40, 0x33, 0x00, // deck A volume, 50 %
+            0xB0.toByte(), 0x00, 0x40, 0x20, 0x00, // tempo, centre
+            0xB0.toByte(), 0x04, 0x40, 0x24, 0x00, // trim
+            0xB0.toByte(), 0x07, 0x40, 0x27, 0x00, // EQ high
+            0xB0.toByte(), 0x0B, 0x40, 0x2B, 0x00, // EQ mid
+            0xB0.toByte(), 0x0F, 0x40, 0x2F, 0x00, // EQ low
+            0xB1.toByte(), 0x13, 0x20, 0x33, 0x00, // deck B volume, 25 %
+            0xB1.toByte(), 0x00, 0x40, 0x20, 0x00, // deck B tempo
+            0xB6.toByte(), 0x08, 0x40, 0x28, 0x00, // master
+            0xB6.toByte(), 0x0C, 0x40, 0x2C, 0x00, // headphone mix
+            0xB6.toByte(), 0x0D, 0x40, 0x2D, 0x00, // headphone level
+            0xB6.toByte(), 0x17, 0x40, 0x37, 0x00, // filter A
+            0xB6.toByte(), 0x18, 0x40, 0x38, 0x00, // filter B
+            0xB6.toByte(), 0x1F, 0x7F, 0x3F, 0x7F  // crossfader, full right
+        )
+        events.clear()
+        decoder.feed(dump)
+        val reported = events.toList()
+        assertTrue(reported.contains("knob 0 VOLUME 0.500"))
+        assertTrue(reported.contains("knob 0 TEMPO 0.500"))
+        assertTrue(reported.contains("knob 0 TRIM 0.500"))
+        assertTrue(reported.contains("knob 0 EQ_HIGH 0.500"))
+        assertTrue(reported.contains("knob 0 EQ_MID 0.500"))
+        assertTrue(reported.contains("knob 0 EQ_LOW 0.500"))
+        assertTrue(reported.contains("knob 1 VOLUME 0.250"))
+        assertTrue(reported.contains("knob 1 TEMPO 0.500"))
+        assertTrue(reported.contains("knob -1 MASTER_LEVEL 0.500"))
+        assertTrue(reported.contains("knob -1 HEADPHONE_MIX 0.500"))
+        assertTrue(reported.contains("knob -1 HEADPHONE_LEVEL 0.500"))
+        assertTrue(reported.contains("knob 0 FILTER 0.500"))
+        assertTrue(reported.contains("knob 1 FILTER 0.500"))
+        assertTrue(reported.contains("knob -1 CROSSFADER 1.000"))
+
+        events.clear()
+        decoder.feed(dump)
+        assertTrue("the keep-alive repeats move nothing", events.isEmpty())
+    }
+
+    @Test
     fun `an LSB before any MSB is ignored`() {
         assertTrue(send(0xB0, 0x24, 0x10).isEmpty())
         assertEquals(listOf("knob 0 TRIM 0.501"), send(0xB0, 0x04, 0x40))

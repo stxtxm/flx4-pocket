@@ -154,6 +154,16 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     /** Where each FLX4 tempo fader sits (-1..1, + at the bottom), NaN until it moves. */
     private val tempoFaders = doubleArrayOf(Double.NaN, Double.NaN)
+
+    /**
+     * The first tempo report after a connection is where the physical fader is, not a move
+     * to take over from: it is adopted, so the deck starts at the speed the controller shows.
+     */
+    private val hardwareTempo = booleanArrayOf(false, false)
+
+    /** Last mixer snapshot written, so the periodic save only writes after a change. */
+    private var savedMixer: FloatArray? = null
+
     private var serviceRunning = false
     private var lastPlayedAt = 0L
 
@@ -223,6 +233,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         masterVu = findViewById(R.id.master_vu)
         setupDecks()
         setupMixer()
+        restoreMixerState()
         setupLibrary()
         setupPanels()
         findViewById<View>(R.id.btn_library).setOnClickListener { showLibrary(!libraryVisible) }
@@ -270,6 +281,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         resumed = false
         ui.removeCallbacks(scanRunnable)
         ui.removeCallbacks(libraryPoll)
+        saveMixerState()
         Choreographer.getInstance().removeFrameCallback(this)
         frameLead?.stop()
         super.onPause()
@@ -396,6 +408,67 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         fxOn = findViewById(R.id.fx_on)
         fxOn.onPress { engine.beatFx.enabled = !engine.beatFx.enabled }
         engine.beatFx.beats = FX_BEATS[fxBeatIndex]
+    }
+
+    /**
+     * The mixer opens on the positions it was left at, so it matches the controller even
+     * before its first position report arrives; the report then corrects anything moved
+     * while the app was closed.
+     */
+    private fun restoreMixerState() {
+        val state = mixerSnapshot()
+        for (i in state.indices) state[i] = preferences.getFloat(MIXER_KEYS[i], state[i])
+        applyMixerState(state)
+        savedMixer = state
+    }
+
+    /** Every saved mixer position, in [MIXER_KEYS] order: the globals, then deck A, then deck B. */
+    private fun mixerSnapshot(): FloatArray {
+        val state = FloatArray(MIXER_KEYS.size)
+        state[0] = engine.crossfader
+        state[1] = engine.masterGain
+        state[2] = engine.headphoneGain
+        state[3] = engine.headphoneMix
+        state[4] = engine.beatFx.depth
+        engine.decks.forEachIndexed { i, deck ->
+            val base = 5 + i * 7
+            state[base] = deck.volume
+            state[base + 1] = deck.trim
+            state[base + 2] = deck.eqHigh
+            state[base + 3] = deck.eqMid
+            state[base + 4] = deck.eqLow
+            state[base + 5] = deck.filter
+            state[base + 6] = deck.tempoSetting.toFloat()
+        }
+        return state
+    }
+
+    private fun applyMixerState(state: FloatArray) {
+        engine.crossfader = state[0]
+        engine.masterGain = state[1]
+        engine.headphoneGain = state[2]
+        engine.headphoneMix = state[3]
+        engine.beatFx.depth = state[4]
+        engine.decks.forEachIndexed { i, deck ->
+            val base = 5 + i * 7
+            deck.volume = state[base]
+            deck.trim = state[base + 1]
+            deck.eqHigh = state[base + 2]
+            deck.eqMid = state[base + 3]
+            deck.eqLow = state[base + 4]
+            deck.filter = state[base + 5]
+            deck.setTempoNormalized(state[base + 6].toDouble())
+        }
+    }
+
+    /** Writes the mixer positions when they changed: once a second at most, and when leaving. */
+    private fun saveMixerState() {
+        val state = mixerSnapshot()
+        if (savedMixer?.contentEquals(state) == true) return
+        savedMixer = state
+        val edit = preferences.edit()
+        for (i in state.indices) edit.putFloat(MIXER_KEYS[i], state[i])
+        edit.apply()
     }
 
     private fun setupLibrary() {
@@ -618,6 +691,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         crossfader.show(engine.crossfader)
         fxDepth.show(engine.beatFx.depth)
         masterVu.setLevel(maxOf(engine.meterL, engine.meterR))
+        if (frame % 60 == 0) saveMixerState() // once a second, and only if something moved
         if (frame++ % 6 != 0) return
 
         // Started while the screen is in front (Android refuses it from the background), so a
@@ -800,7 +874,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onMidiStatus(name: String?) {
         midiName = name
-        if (name != null) toast("$name connected") else tempoFaders.fill(Double.NaN)
+        if (name != null) {
+            // A fresh connection: the first tempo report says where the physical fader is.
+            hardwareTempo.fill(false)
+            toast("$name connected")
+        } else {
+            tempoFaders.fill(Double.NaN)
+        }
     }
 
     // Flx4Midi calls these on its MIDI thread, the tests on the main one. What changes the sound is done
@@ -928,6 +1008,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         val current = d.tempoPosition
         val last = tempoFaders[index]
         tempoFaders[index] = position
+        if (!hardwareTempo[index]) {
+            hardwareTempo[index] = true
+            // The first report of a connection is the physical position, not a move to take
+            // over from: the deck adopts it. A playing deck keeps its speed instead of jumping.
+            if (!d.syncEnabled && !d.playing) d.setTempoNormalized(position)
+            return
+        }
         if (d.syncEnabled) return // as on Pioneer gear, a synced deck ignores its fader: SYNC off hands the tempo back
         val inControl = !last.isNaN() && abs(last - current) < TAKEOVER
         val crossed = !last.isNaN() && (last - current) * (position - current) <= 0.0
@@ -1867,6 +1954,15 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         const val DEFAULT_WAVE_MID = "#FF9A2E"
         const val DEFAULT_WAVE_HIGH = "#F4F7FB"
         val PANEL_PREFS = arrayOf("panel_deck_a", "panel_mixer", "panel_deck_b")
+
+        /** Saved mixer positions, in [mixerSnapshot] order. */
+        val MIXER_KEYS = arrayOf(
+            "mixer_crossfader", "mixer_master", "mixer_headphones", "mixer_cue_mix", "mixer_fx_depth",
+            "mixer_a_volume", "mixer_a_trim", "mixer_a_eq_high", "mixer_a_eq_mid", "mixer_a_eq_low",
+            "mixer_a_filter", "mixer_a_tempo",
+            "mixer_b_volume", "mixer_b_trim", "mixer_b_eq_high", "mixer_b_eq_mid", "mixer_b_eq_low",
+            "mixer_b_filter", "mixer_b_tempo"
+        )
 
         /** Two LOAD presses closer than this are a double press (instant doubles). */
         const val DOUBLE_PRESS_MS = 400L

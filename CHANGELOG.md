@@ -20,6 +20,14 @@ Precise jog cueing: the playhead lands where the hand stops, and SHIFT + jog is 
 - **Scratch filter:** gains are time constants too, so the feel no longer changes with the block
   size or output rate.
 
+### Added
+
+- **Mixer state at startup:** knob, channel fader, crossfader and tempo fader positions are saved
+  when the app leaves and restored at launch, so the screen opens where the controller was even
+  before MIDI answers. The FLX4's first position report after a connection is adopted as the
+  physical position, tempo faders included; later moves keep the soft takeover, and a playing deck
+  is not restarted at a new speed by a reconnection.
+
 ## 0.7.7
 
 Library browse cursor fix and a first, tighter `SYNC` + quantize pass.

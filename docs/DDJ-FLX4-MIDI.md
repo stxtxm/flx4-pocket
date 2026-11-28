@@ -44,7 +44,7 @@ Status bytes: deck 1 `0x90`/`0xB0`, deck 2 `0x91`/`0xB1`, Beat FX
 | Jog platter, touched | CC | `0x22` | Scratch: relative, `0x40` = still, 720 ticks per turn; the first tick starts the scratch even if the touch note is late | yes |
 | Jog side / vinyl off | CC | `0x21` / `0x23` | Pitch bend while playing; fine positioning, 2.5 ms per tick, when paused | yes |
 | SHIFT + jog | CC | `0x29` | Search: 20 ms per tick when paused, a fast temporary bend while playing (not jumps) | yes |
-| TEMPO | CC | `0x00` + `0x20` | Pitch fader, with soft takeover (it drives the tempo once it reaches the deck's playing speed). Ignored while the deck is synced, as on Pioneer players: SYNC off keeps the tempo and hands it back. Value 0 is the "+" end (fastest) | yes |
+| TEMPO | CC | `0x00` + `0x20` | Pitch fader. Its first report after a connection is adopted as the physical position; after that it uses soft takeover (it drives the tempo once it reaches the deck's playing speed). Ignored while the deck is synced, as on Pioneer players: SYNC off keeps the tempo and hands it back. Value 0 is the "+" end (fastest) | yes |
 | TRIM | CC | `0x04` + `0x24` | Trim, unity at centre | yes |
 | EQ HI / MID / LOW | CC | `0x07` / `0x0B` / `0x0F` (+ `0x20`) | −26 / +6 dB shelf / peak / shelf, like a DJM | yes |
 | Channel fader | CC | `0x13` + `0x33` | Channel volume | yes |
@@ -138,7 +138,9 @@ on the controller answering it with the position of its faders and knobs, so
 the app's mixer matches the hardware from the moment it is plugged in. `Flx4Decoder` reports a control only
 when its position changes: a repeated answer can never undo a change made on
 the touch screen. The decoder is reset on each connection, so the first answer
-always applies. Not yet verified on hardware.
+always applies. The app also saves the positions when it leaves and restores
+them at launch, so the screen opens where the controller was even before the
+first answer arrives. Not yet verified on hardware.
 
 ## Sync, loops and tap
 

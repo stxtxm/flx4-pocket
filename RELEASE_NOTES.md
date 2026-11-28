@@ -10,3 +10,10 @@ Precise jog cueing, closer to rekordbox/Serato:
   while playing instead of jumps.
 - Jog bend keeps the pre-0.7.6 strength: the 0.7.6 smaller blocks had halved the nudge per tick.
 - Scratch and bend gains are time-based, so block size and output rate no longer change the feel.
+
+The mixer also opens on the controller's positions:
+
+- Knobs, channel faders, crossfader and tempo faders are saved when the app leaves and restored
+  at startup, before the FLX4 has answered.
+- The FLX4's first position report after connecting is adopted as-is, tempo faders included, so
+  the app and the hardware agree without moving anything.

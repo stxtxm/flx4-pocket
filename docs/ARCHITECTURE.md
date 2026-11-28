@@ -223,7 +223,9 @@ the same reason.
   released. SYNC off folds the factor into the deck's
   own tempo, so nothing jumps, and
   `tempoPosition` is where a fader must sit for that speed: the FLX4 tempo
-  fader, ignored while synced, takes over there (soft takeover).
+  fader, ignored while synced, takes over there (soft takeover). The first
+  report after a connection is the physical position and is adopted, so the
+  deck starts at the speed the controller shows.
 - **Loops**: manual in/out (quantized to the grid when Q is on), beat loops,
   halve/double, reloop. `loopBeats()` gives the length in beats, exact for
   the pad sizes so the pads and the screen can show it. A jump past the loop
