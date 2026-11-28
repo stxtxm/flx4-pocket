@@ -49,14 +49,14 @@ class BpmAnalyzerTest {
      * a valid grid origin. This asserts beat alignment rather than a specific
      * beat index, which is what sync actually consumes.
      */
-    private fun assertOnBeat(anchor: Double, expected: Double, bpm: Double) {
+    private fun assertOnBeat(anchor: Double, expected: Double, bpm: Double, maxDeltaSec: Double = 0.008) {
         val period = 60.0 / bpm
         var delta = (anchor - expected) % period
         if (delta < 0.0) delta += period
         delta = minOf(delta, period - delta)
         assertTrue(
-            "anchor $anchor should sit on a beat near $expected (period $period)",
-            abs(delta) < 0.008 // an energy frame is 5.8 ms, and the click generators floor to a frame
+            "anchor $anchor should sit within ${maxDeltaSec}s of a beat near $expected (delta $delta, period $period)",
+            abs(delta) < maxDeltaSec
         )
     }
 
@@ -167,7 +167,32 @@ class BpmAnalyzerTest {
         }
         val grid = onsets.estimate()!!
         assertEquals(bpm, grid.bpm, 0.02)
-        assertOnBeat(grid.anchorSec, expected = first, bpm = bpm)
+        assertOnBeat(grid.anchorSec, expected = first, bpm = bpm, maxDeltaSec = 0.0025)
+    }
+
+    @Test
+    fun `soft-attack pitch-drop kick anchors on its rising edge within 3 ms`() {
+        val rate = 44100
+        val bpm = 125.0
+        val first = 0.180
+        val period = rate * 60.0 / bpm
+        val onsets = BpmAnalyzer.Onsets(rate)
+        val block = FloatArray(rate * 2)
+        for (second in 0 until 45) {
+            for (f in 0 until rate) {
+                val since = ((second.toLong() * rate + f - first * rate) % period + period) % period / rate
+                // 808/techno pitch-drop kick (160 -> 50 Hz sweep) with soft 4 ms envelope ramp
+                val env = (1.0 - Math.exp(-since / 0.004)) * Math.exp(-since * 9.0)
+                val phase = 2.0 * Math.PI * (50.0 * since + 110.0 * 0.025 * (1.0 - Math.exp(-since / 0.025)))
+                val v = (env * Math.sin(phase) * 0.85).toFloat()
+                block[f * 2] = v
+                block[f * 2 + 1] = v
+            }
+            onsets.add(block, rate)
+        }
+        val grid = onsets.estimate()!!
+        assertEquals(bpm, grid.bpm, 0.02)
+        assertOnBeat(grid.anchorSec, expected = first, bpm = bpm, maxDeltaSec = 0.003)
     }
 
     @Test

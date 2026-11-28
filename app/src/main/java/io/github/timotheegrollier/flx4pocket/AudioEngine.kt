@@ -281,6 +281,12 @@ class AudioEngine(context: Context) {
 
     private fun tryStartAAudio(wantedChannels: Int, target: AudioDeviceInfo?): Boolean {
         val usbDevice = target?.takeIf { isUsbSink(it) }
+        val bt = target != null && isBluetoothSink(target)
+        val profile = when {
+            usbDevice != null -> AAudioOutput.PROFILE_USB
+            bt -> AAudioOutput.PROFILE_BLUETOOTH
+            else -> AAudioOutput.PROFILE_DIRECT
+        }
         if (usbDevice != null) {
             // Reset any prior preferred mixer override before probing raw low-latency paths.
             clearUsbPreferences(usbDevice)
@@ -290,15 +296,15 @@ class AudioEngine(context: Context) {
 
         var best: AAudioOutput.Metrics? = null
         fun consider(ch: Int, rate: Int, isFloat: Boolean, sharing: Int, usage: Int): Boolean {
-            val cand = sink.openCandidate(devId, ch, rate, isFloat, sharing, usage) ?: return false
+            val cand = sink.openCandidate(devId, ch, rate, isFloat, sharing, usage, profile) ?: return false
             if (best == null || cand.score() > best!!.score()) {
                 best?.let(sink::closeCandidate)
                 best = cand
             } else {
                 sink.closeCandidate(cand)
             }
-            // Stop probing immediately once an exclusive low-latency stream <= 10.5 ms burst is secured.
-            return best!!.lowLatency && best!!.exclusive && best!!.burstMs <= 10.5
+            // Stop probing immediately once an exclusive low-latency stream with low buffer/burst is secured.
+            return best!!.lowLatency && best!!.exclusive && best!!.burstMs <= 10.5 && best!!.bufferMs <= 16.0
         }
 
         val nativeRate = if (target != null) {
@@ -310,24 +316,49 @@ class AudioEngine(context: Context) {
         val channelPlans = if (wantedChannels == 4) intArrayOf(4, 2) else intArrayOf(wantedChannels)
         for (ch in channelPlans) {
             var optimal = false
-            if (usbDevice != null) {
-                optimal = consider(ch, 0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
-                    consider(ch, 0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
-                    consider(ch, nativeRate, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_MEDIA) ||
-                    consider(ch, nativeRate, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                    consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                    consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
+            when {
+                usbDevice != null -> {
+                    optimal = consider(ch, 0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, nativeRate, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_MEDIA) ||
+                        consider(ch, nativeRate, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
 
-                // On Android 14+, if USB missed LOW_LATENCY, try matching explicit USB mixer attributes
-                // with USAGE_MEDIA (including 44.1 kHz / BIT_PERFECT where hardware exposes it).
-                if (!optimal && !(best?.lowLatency == true) && Build.VERSION.SDK_INT >= 34) {
-                    probeUsbPreferredMixer(usbDevice, ch, ::consider) { best }
+                    // On Android 14+, if USB missed LOW_LATENCY, try matching explicit USB mixer attributes
+                    // with USAGE_MEDIA (including 44.1 kHz / BIT_PERFECT where hardware exposes it).
+                    if (!optimal && !(best?.lowLatency == true) && Build.VERSION.SDK_INT >= 34) {
+                        probeUsbPreferredMixer(usbDevice, ch, ::consider) { best }
+                    }
                 }
-            } else {
-                optimal = consider(ch, nativeRate, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
-                    consider(ch, nativeRate, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
-                    consider(ch, nativeRate, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                    consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME)
+                bt -> {
+                    // Bluetooth: probe unspecified rate (matches active A2DP/BLE codec without resampling),
+                    // 44.1 kHz (SBC/AAC native), and 48 kHz (BLE Audio / LDAC / aptX); USAGE_GAME signals
+                    // Android 13+ BT Low-Latency / LE Audio Game Mode. Keep probing to pick smallest bufferMs.
+                    optimal = consider(ch, 0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 44100, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 44100, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 48000, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
+                }
+                else -> {
+                    // Phone speaker / wired headphones: try UNSPECIFIED (0) first so MMAP/HAL picks its exact
+                    // native rate & exclusive path without mixer resampling, then explicit native rate & MEDIA fallback.
+                    optimal = consider(ch, 0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, nativeRate, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, nativeRate, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_MEDIA) ||
+                        consider(ch, 0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_MEDIA) ||
+                        consider(ch, 0, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, nativeRate, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, nativeRate, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
+                        consider(ch, 0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
+                }
             }
             if (optimal || (ch == 4 && best?.lowLatency == true)) break
         }
@@ -618,7 +649,7 @@ class AudioEngine(context: Context) {
             done += chunk
         }
 
-        if ((++aaudioStatBlocks and 31L) == 0L) {
+        if ((++aaudioStatBlocks and 7L) == 0L) {
             val sink = aaudio ?: return
             if (sink.pollStats(decks[0].playing || decks[1].playing, aaudioStats)) {
                 dropouts = aaudioStats[1]

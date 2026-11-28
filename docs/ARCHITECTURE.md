@@ -53,25 +53,30 @@ to open.
 fast low-latency path (`PERFORMANCE_MODE_LOW_LATENCY`, `MMAP`/`EXCLUSIVE` or
 fast `SHARED`, and `SCHED_FIFO` callback priority) only when the stream format
 and rate match the HAL without software resampling or spatial processing.
-On USB interfaces such as the DDJ-FLX4, `tryStartAAudio` probes `EXCLUSIVE` and
-`SHARED` modes across native rates and formats before starting audio; if low
-latency is still missed on Android 14+, it queries `getSupportedMixerAttributes`
-and calls `setPreferredMixerAttributes` with `USAGE_MEDIA` (required by Android
-14+) to align the USB hardware mixer at 44.1 kHz or native 48 kHz. On the
-`AudioTrack` fallback, `setStartThresholdInFrames` (API 31+) prevents Android
-from pre-buffering full capacity before starting. On devices where 4 channels
-is not natively mixed by the HAL (such as the Pixel 9 family), stereo is used
-directly to avoid software downmixing delay. The status line shows `AAudio` /
-`fast` when low-latency is active, sample rate, and measured output delay.
+`tryStartAAudio` uses profile-aware probing (`PROFILE_DIRECT`, `PROFILE_USB`,
+`PROFILE_BLUETOOTH`): on USB interfaces such as the DDJ-FLX4 it probes
+`EXCLUSIVE` and `SHARED` modes across native/unspecified rates and formats and
+falls back to Android 14+ `getSupportedMixerAttributes` /
+`setPreferredMixerAttributes` with `USAGE_MEDIA`; on phone speakers/wired
+outputs it tries unspecified `EXCLUSIVE` MMAP first (`USAGE_GAME`) so the HAL
+picks its lowest-latency native rate directly; on Bluetooth it probes
+unspecified/44.1/48 kHz with `USAGE_GAME` to request Android 13+ BT
+Low-Latency / LE Audio Game Mode. Both AAudio candidate selection and
+`AudioTrack` fallback avoid 4-channel streams where the HAL does not mix them
+natively (such as the Pixel 9 family). The status line shows `AAudio` / `fast`
+when low-latency is active, sample rate, and measured output delay.
 
-**Buffer.** AAudio streams start near two hardware bursts (~8–10 ms when bursts
-are 4–5 ms, floored around ~6 ms on tiny USB periods); the `AudioTrack`
-fallback starts on two 5 ms bursts on USB (or 256 frames elsewhere). Both
-backends monitor underruns (`AAudioStream_getXRunCount` / `AudioTrack.getUnderrunCount`),
-growing by one burst/64-frame block after a glitch (up to a ~40 ms ceiling) and
-shrinking back toward the active floor after 10 s idle or 30 s of glitch-free
-playback, pinning any size that underruns again so one stall never inflates
-latency for the rest of the set.
+**Buffer.** USB AAudio streams start near two hardware bursts (~8–10 ms when
+bursts are 4–5 ms, floored around ~6 ms on tiny USB periods); Bluetooth and
+low-latency direct phone/wired streams start at 1 burst (~4 ms floor on
+low-latency speaker HALs, avoiding doubling large BT bursts), and callback #8
+immediately trims the stream buffer if Android pre-allocated larger headroom.
+Both native and `AudioTrack` backends monitor underruns
+(`AAudioStream_getXRunCount` / `AudioTrack.getUnderrunCount`), growing by one
+burst/64-frame block after a glitch (up to a ~40 ms direct/USB or ~83 ms BT
+ceiling) and shrinking back toward the active floor after 10 s idle or 30 s of
+glitch-free playback, pinning any size that underruns again so one stall never
+inflates latency for the rest of the set.
 
 **Controller input.** MIDI bytes are decoded on the MIDI port's own reader
 thread, raised to audio priority. Performance controls (knobs and faders except
@@ -217,16 +222,20 @@ the same reason.
   nearer of half, same and double speed (87 against 174 BPM is one tempo, and
   so is 80 against 160), recomputed every block so it follows the master's
   tempo; the octave it picked holds while the master's grid stays the same.
-  A synced deck locks to the master's grid as on rekordbox, and `BpmAnalyzer.anchor()`
-  steps onto the leading attack edge of the first kick (`|grid4` analysis cache)
-  so transients line up at sample zero rather than inside the kick body. When
-  launching a paused synced deck via `PLAY` with Quantize enabled, `Deck` arms
-  a sample-accurate launch (`syncLaunchPending` / `syncDelayFrames`) and waits
-  until the exact frame the master hits a shared beat (across 0.5x, 1x, or 2x
-  octaves) so Beat 1's kick starts intact on the master's kick without chopping
-  the attack or skipping to Beat 2; if pressed within 0.04 beats right after the
-  beat, playback starts immediately from sample 0 and catches up smoothly via a
-  temporary pitch bend (`<= ±5%`). Pressing `SYNC` while a deck is already
+  A synced deck locks to the master's grid as on rekordbox: `BpmAnalyzer.Onsets`
+  tracks ~1 ms fine-resolution full-band and kick-band energy (`|grid5`
+  analysis cache), sweeps to refine tempo across the whole track, and places
+  `anchorSec` on the 20% rising edge of the initial attack click/transient
+  preceding the kick sub swell. In `AudioSource`, initial streaming writes use
+  sequential decoded frame indices and compensate initial container PTS offsets
+  on seeks so `PcmRing`, `TrackBuffer`, and `BpmAnalyzer` align sample-for-sample.
+  When launching a paused synced deck via `PLAY` with Quantize enabled, `Deck`
+  arms a sample-accurate launch (`syncLaunchPending` / `syncDelayFrames`) and
+  waits until the exact frame the master hits a shared beat (across 0.5x, 1x,
+  or 2x octaves) so Beat 1's kick starts intact on the master's kick without
+  chopping the attack or skipping to Beat 2; only within `0.006` beats (~3 ms at
+  120 BPM) right after the beat does playback start immediately from sample 0
+  and catch up smoothly via a temporary pitch bend (`<= ±5%`). Pressing `SYNC` while a deck is already
   playing aligns directly along the shortest phase path (`alignToMasterPhase`)
   without pre-snapping to the follower's own grid, avoiding double jumps near
   half-beat. Before locking, `alignGridToKick` compares the low band on the beat

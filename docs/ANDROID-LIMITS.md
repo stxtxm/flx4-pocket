@@ -131,13 +131,17 @@ different key under the same application id.
   real-time `SCHED_FIFO` callback thread and XRun-adaptive growth/shrink.
   What remains is Android's fast mixer / USB isochronous transport plus the
   controller's DAC (~10–15 ms hardware floor), with `AudioTrack` kept as an
-  automatic fallback on Android 8.0 (API 26) or if AAudio fails to open.
+  automatic fallback on Android 8.0 (API 26) or if AAudio fails to open. On
+  phone speakers/wired outputs (`PROFILE_DIRECT`), native AAudio probes
+  unspecified-rate `EXCLUSIVE` MMAP and starts at a 1-burst (~4 ms) floor with
+  early buffer trimming at callback #8.
 - **Bluetooth.** Classic Bluetooth audio (A2DP) adds 150 to 300 ms that no app
-  can remove: it is the codec, the radio and the headset's own buffer. The app
-  asks for the link's low-latency mode (Android 14+, a fast stream with the
-  game usage); only LE Audio headsets and some A2DP ones have one, and they
-  then add some 30 to 60 ms. The status line shows the result. Even then it is
-  not usable for scratching or jog cueing; to mix, listen on the FLX4.
+  can remove: it is the codec, the radio and the headset's own buffer. From
+  0.8.4, `PROFILE_BLUETOOTH` probes unspecified/44.1/48 kHz AAudio with
+  `USAGE_GAME`, 1-burst initial sizing, and early buffer trimming so Android 13+
+  low-latency A2DP / LE Audio headsets get their lowest available link delay
+  (~30 to 60 ms). The status line shows the live measured result. Even then it
+  is not usable for scratching or jog cueing; to mix, listen on the FLX4.
 - The waveforms are drawn that reported delay behind the mixer, and on
   Android 13+ ahead by the time a frame takes to reach the screen, so the beat
   under the playhead is the beat being heard when it is seen.

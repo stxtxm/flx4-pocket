@@ -909,6 +909,23 @@ class DeckTest {
     }
 
     @Test
+    fun `PLAY pressed just past 3 ms after beat waits cleanly for the next beat without flamming`() {
+        val master = master(120.0, anchor = 0.0)
+        master.togglePlay()
+        play(0.506, target = master) // 6 ms past beat 1 (phase ~0.012 > 0.006 tolerance)
+
+        deck.seekTo(0.0)
+        assertTrue(deck.engageSync(master))
+        deck.togglePlay()
+        together(0.05, master)
+        assertEquals("waits instead of producing a 6 ms double-kick flam", 0.0, deck.positionSec, 1e-9)
+
+        together(0.50, master)
+        assertTrue("launches once the next master beat arrives", deck.positionSec > 0.01)
+        assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-4)
+    }
+
+    @Test
     fun `SYNC pressed while playing near half-beat aligns via shortest path without double jump`() {
         val master = master(120.0, anchor = 0.0)
         master.togglePlay()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.4
+
+- Sub-millisecond kick-precision beat grid: `BpmAnalyzer` now tracks ~1 ms fine-resolution full-band and kick-band onsets (`|grid5` cache key), sweeps to refine tempo against multi-minute drift, and locks the beat anchor onto the initial 20% rising transient edge preceding the sub-bass swell.
+- Fixed MediaCodec container/encoder initial PTS offset in `AudioSource` (`sequentialFrame` + `basePtsUs`) so `PcmRing` matches `TrackBuffer` and `BpmAnalyzer` frame-for-frame on MP3/AAC files.
+- Lower Bluetooth and phone speaker/wired latency: profile-aware native AAudio probing (`PROFILE_DIRECT`, `PROFILE_USB`, `PROFILE_BLUETOOTH`) uses MMAP/HAL unspecified native rate, Android 13+ BT Low-Latency `USAGE_GAME`, 1-burst initial sizing on BT and low-latency direct outputs, and callback-8 early buffer shrinking.
+- More responsive jog wheel (`JOG_BEND_TAU = 0.045`, `JOG_BEND_PER_TICK = 0.048`, `JOG_BEND_MAX = 0.65`) and UI-only MIDI LED/toast dispatch (`onMainUi`) that never stalls `direct{}` jog or cue events.
+- Tightened quantized sync launch immediate tolerance to `0.006` beats (~3 ms at 120 BPM) to eliminate post-beat double-kick flams.
+
 ## 0.8.3
 
 - Native AAudio low-latency output (`libaaudio.so` + `SCHED_FIFO` callback) bypassing Java `AudioTrack` ~60 ms USB buffering on Android 8.1+ (including Pixel 9a + DDJ-FLX4), with API 34+ USB `USAGE_MEDIA` mixer attribute probing and zero-regression `AudioTrack` fallback.

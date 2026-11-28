@@ -38,6 +38,7 @@ object BpmAnalyzer {
     /** Collects the short-time energy of a PCM stream, the input of [estimate]. */
     class Onsets(private val sampleRate: Int) {
         private val hop = max(64, sampleRate / 172)
+        private val fineHop = max(16, sampleRate / 1000)
         private val kickAlpha = 1.0 - exp(-2.0 * Math.PI * KICK_HZ / sampleRate)
         private var energies = FloatArray(16_384)
         private var kicks = FloatArray(16_384)
@@ -47,6 +48,13 @@ object BpmAnalyzer {
         private var kick = 0.0
         private var count = 0
 
+        private var fineFull = FloatArray(32_768)
+        private var fineKick = FloatArray(32_768)
+        private var fineSize = 0
+        private var fineSum = 0.0
+        private var fineKickSum = 0.0
+        private var fineCount = 0
+
         val seconds: Double get() = size.toDouble() * hop / sampleRate
 
         fun add(stereo: FloatArray, frames: Int) {
@@ -54,8 +62,12 @@ object BpmAnalyzer {
                 val mono = (stereo[f * 2] + stereo[f * 2 + 1]) * 0.5
                 // One-pole low pass: the kick and the bass, which mark the beat.
                 kick += kickAlpha * (mono - kick)
-                sum += mono * mono
-                kickSum += kick * kick
+                val sq = mono * mono
+                val ksq = kick * kick
+                sum += sq
+                kickSum += ksq
+                fineSum += sq
+                fineKickSum += ksq
                 if (++count == hop) {
                     if (size == energies.size) {
                         energies = energies.copyOf(size * 2)
@@ -68,27 +80,66 @@ object BpmAnalyzer {
                     kickSum = 0.0
                     count = 0
                 }
+                if (++fineCount == fineHop) {
+                    if (fineSize == fineFull.size) {
+                        fineFull = fineFull.copyOf(fineSize * 2)
+                        fineKick = fineKick.copyOf(fineSize * 2)
+                    }
+                    fineFull[fineSize] = (fineSum / fineHop).toFloat()
+                    fineKick[fineSize] = (fineKickSum / fineHop).toFloat()
+                    fineSize++
+                    fineSum = 0.0
+                    fineKickSum = 0.0
+                    fineCount = 0
+                }
             }
         }
 
         /** Null when there is less than eight seconds of audio or no clear pulse. */
         fun estimate(): Estimate? {
             if (seconds < 8.0) return null
-            return estimate(energies.copyOf(size), kicks.copyOf(size), sampleRate.toDouble() / hop)
+            val fps = sampleRate.toDouble() / hop
+            val rawE = energies.copyOf(size)
+            val rawK = kicks.copyOf(size)
+            val coarse = estimateCoarse(rawE, rawK, fps) ?: return null
+            if (fineSize < 256) {
+                val kEnv = envelope(rawK, fps)
+                return Estimate(60.0 * fps / coarse.period, anchor(kEnv, coarse.period) / fps, coarse.confidence)
+            }
+            val fineFps = sampleRate.toDouble() / fineHop
+            val fullSlice = fineFull.copyOf(fineSize)
+            val kickSlice = fineKick.copyOf(fineSize)
+            val finePeriod0 = coarse.period * (hop.toDouble() / fineHop)
+            val finePeriod = refineFinePeriod(fullSlice, fineFps, finePeriod0)
+            val anchorFine = anchorFineTransient(fullSlice, kickSlice, fineFps, finePeriod)
+            return Estimate(
+                bpm = 60.0 * fineFps / finePeriod,
+                anchorSec = anchorFine / fineFps,
+                confidence = coarse.confidence
+            )
         }
     }
+
+    private data class Coarse(val period: Double, val confidence: Double)
 
     /**
      * Returns the tempo and the time of one beat in the analysed window.
      * Exposed for unit tests.
      */
-    fun estimate(rawEnergy: FloatArray, fps: Double): Estimate? = estimate(rawEnergy, null, fps)
+    fun estimate(rawEnergy: FloatArray, fps: Double): Estimate? {
+        val coarse = estimateCoarse(rawEnergy, null, fps) ?: return null
+        val env = envelope(rawEnergy, fps)
+        return Estimate(
+            bpm = 60.0 * fps / coarse.period,
+            anchorSec = anchor(env, coarse.period) / fps,
+            confidence = coarse.confidence
+        )
+    }
 
-    private fun estimate(rawEnergy: FloatArray, kickEnergy: FloatArray?, fps: Double): Estimate? {
+    private fun estimateCoarse(rawEnergy: FloatArray, kickEnergy: FloatArray?, fps: Double): Coarse? {
         if (fps <= 0.0 || rawEnergy.size < 64) return null
         val n = rawEnergy.size
         val env = envelope(rawEnergy, fps)
-        val kickEnv = if (kickEnergy != null && kickEnergy.size == n) envelope(kickEnergy, fps) else env
 
         val minLag = max(2, (fps * 60.0 / MAX_BPM).roundToInt())
         val maxLag = min(n / 2, (fps * 60.0 / (MIN_BPM * 0.85)).roundToInt())
@@ -160,13 +211,7 @@ object BpmAnalyzer {
         // The comb picks the octave; a few autocorrelation peaks over many beats then
         // place the period to a hundredth of a BPM, which one beat cannot tell.
         val period = refine(env, bestPeriod)
-
-        val anchor = anchor(kickEnv, period)
-        return Estimate(
-            bpm = 60.0 * fps / period,
-            anchorSec = anchor / fps,
-            confidence = if (confidence.isFinite()) confidence else 0.0
-        )
+        return Coarse(period, if (confidence.isFinite()) confidence else 0.0)
     }
 
     /** The final analysis keeps the octave the preview published, unless the two are not the same tempo. */
@@ -175,12 +220,15 @@ object BpmAnalyzer {
         return listOf(bpm / 2.0, bpm, bpm * 2.0).firstOrNull { abs(it / reference - 1.0) < 0.04 } ?: bpm
     }
 
-    /** Onset energy: the rise of the short-time energy, minus its slow average. */
+    /** Onset energy: normalized log-rise of the short-time energy, minus its slow average. */
     private fun envelope(rawEnergy: FloatArray, fps: Double): DoubleArray {
         val n = rawEnergy.size
+        var maxE = 0.0
+        for (i in 0 until n) if (rawEnergy[i] > maxE) maxE = rawEnergy[i].toDouble()
+        val gain = if (maxE > 1e-9 && maxE < 0.5) 1.0 / maxE else 1.0
         val onset = DoubleArray(n)
         for (i in 1 until n) {
-            onset[i] = max(0.0, ln(1.0 + rawEnergy[i]) - ln(1.0 + rawEnergy[i - 1]))
+            onset[i] = max(0.0, ln(1.0 + gain * rawEnergy[i]) - ln(1.0 + gain * rawEnergy[i - 1]))
         }
         // Remove the slow envelope so the autocorrelation sees transients rather
         // than the overall loudness of the track.
@@ -278,10 +326,186 @@ object BpmAnalyzer {
     }
 
     /**
-     * Folds the whole stretch onto one beat and finds the leading attack of the kick:
-     * starting at the busiest beat cluster, step back while the leading edge still carries
-     * significant attack energy so the grid sits on the start of the kick transient rather
-     * than tens of milliseconds inside its sub-bass body.
+     * Refines [finePeriod0] (~1 ms resolution) by sweeping a narrow window around it and
+     * maximizing the folded 2-ms kick onset concentration across salient peaks over the
+     * whole track, preventing multi-minute phase drift that smears kick anchors.
+     */
+    private fun refineFinePeriod(fineFull: FloatArray, fineFps: Double, finePeriod0: Double): Double {
+        val env = envelope(fineFull, fineFps)
+        val n = env.size
+        // Pick top salient onset peaks in every ~0.5 s chunk so work stays < 0.2 ms even on 10 min tracks.
+        val chunk = max(32, (fineFps * 0.45).roundToInt())
+        val peakIdx = IntArray(n / chunk + 2)
+        val peakVal = DoubleArray(n / chunk + 2)
+        var count = 0
+        var i = 1
+        while (i < n - 1) {
+            val end = min(n - 1, i + chunk)
+            var bestAt = -1
+            var bestV = 0.0
+            for (k in i until end) {
+                val v = env[k]
+                if (v > bestV && v >= env[k - 1] && v >= env[k + 1]) {
+                    bestV = v
+                    bestAt = k
+                }
+            }
+            if (bestAt >= 0 && bestV > 0.0) {
+                peakIdx[count] = bestAt
+                peakVal[count] = bestV
+                count++
+            }
+            i = end
+        }
+        if (count < 8) return finePeriod0
+
+        fun phasePeakScore(period: Double): Double {
+            val buckets = max(16, ceil(period).toInt())
+            val bins = DoubleArray(buckets)
+            for (p in 0 until count) {
+                val ph = peakIdx[p] - floor(peakIdx[p] / period) * period
+                val b = min(ph.toInt(), buckets - 1)
+                bins[b] += peakVal[p]
+            }
+            var best = 0.0
+            for (b in 0 until buckets) {
+                val s = bins[(b + buckets - 1) % buckets] + bins[b] + bins[(b + 1) % buckets]
+                if (s > best) best = s
+            }
+            return best
+        }
+
+        var bestP = finePeriod0
+        var bestS = phasePeakScore(finePeriod0)
+        // Broad local sweep +-0.12% then ultra-fine +-0.015%.
+        val sweeps = arrayOf(0.0012 to 48, 0.00015 to 32)
+        for ((reach, steps) in sweeps) {
+            val center = bestP
+            for (s in 0..steps) {
+                val p = center * (1.0 + reach * (2.0 * s / steps - 1.0))
+                val sc = phasePeakScore(p)
+                if (sc > bestS) {
+                    bestS = sc
+                    bestP = p
+                }
+            }
+        }
+        return bestP
+    }
+
+    /**
+     * Folds ~1 ms energy curves across one beat: [fineKick] isolates the low-frequency kick
+     * beats (never offbeat hats), while [fineFull] locates the exact full-band leading transient
+     * rise (`t_0`) preceding the sub body so kick attacks lock cleanly to < 1 ms.
+     */
+    private fun anchorFineTransient(
+        fineFull: FloatArray,
+        fineKick: FloatArray,
+        fineFps: Double,
+        period: Double
+    ): Double {
+        val buckets = ceil(period).toInt()
+        if (buckets <= 4 || fineFull.size < 16) return 0.0
+        val kickEnv = envelope(fineKick, fineFps)
+        val attackEnv = envelope(fineFull, fineFps)
+
+        val foldKick = DoubleArray(buckets)
+        val foldAttack = DoubleArray(buckets)
+        val foldAmp = DoubleArray(buckets)
+        val counts = IntArray(buckets)
+
+        for (i in fineFull.indices) {
+            val ph = i - floor(i / period) * period
+            val b = min(ph.toInt(), buckets - 1)
+            foldKick[b] += kickEnv[i]
+            foldAttack[b] += attackEnv[i]
+            foldAmp[b] += kotlin.math.sqrt(fineFull[i].toDouble().coerceAtLeast(0.0))
+            counts[b]++
+        }
+        for (b in 0 until buckets) {
+            if (counts[b] > 0) foldAmp[b] /= counts[b]
+        }
+
+        // 1. Find unmistakable low-frequency kick beat cluster (~17 ms smoothing window).
+        val smoothR = max(2, (fineFps * 0.008).roundToInt())
+        var kickPeakBin = 0
+        var bestKick = -1.0
+        for (b in 0 until buckets) {
+            var sum = 0.0
+            for (d in -smoothR..smoothR) {
+                val idx = (b + d + buckets) % buckets
+                sum += foldKick[idx]
+            }
+            if (sum > bestKick) {
+                bestKick = sum
+                kickPeakBin = b
+            }
+        }
+
+        // 2. Measure pre-kick quiet trough ~[kickPeak - 45ms .. kickPeak - 20ms].
+        val backFar = (fineFps * 0.045).roundToInt()
+        val backNear = (fineFps * 0.020).roundToInt()
+        var preFloor = Double.MAX_VALUE
+        for (d in -backFar..-backNear) {
+            val idx = ((kickPeakBin + d) % buckets + buckets) % buckets
+            if (foldAmp[idx] < preFloor) preFloor = foldAmp[idx]
+        }
+        if (preFloor == Double.MAX_VALUE) preFloor = 0.0
+
+        // 3. Locate the initial full-band attack peak in [-36 ms .. +4 ms] around the kick peak.
+        val searchBack = (fineFps * 0.036).roundToInt()
+        val searchFwd = (fineFps * 0.004).roundToInt()
+        var maxAtk = 0.0
+        var atkPeakOffset = 0
+        for (d in -searchBack..searchFwd) {
+            val idx = ((kickPeakBin + d) % buckets + buckets) % buckets
+            if (foldAttack[idx] > maxAtk) {
+                maxAtk = foldAttack[idx]
+                atkPeakOffset = d
+            }
+        }
+        if (maxAtk <= 0.0) return kickPeakBin.toDouble()
+
+        // Prefer an earlier sharp click transient immediately preceding the sub swell (up to -14 ms before maxAtk).
+        val clickLookback = (fineFps * 0.014).roundToInt()
+        var initialAtkOffset = atkPeakOffset
+        for (d in max(-searchBack, atkPeakOffset - clickLookback)..atkPeakOffset) {
+            val idx = ((kickPeakBin + d) % buckets + buckets) % buckets
+            val prev = ((kickPeakBin + d - 1) % buckets + buckets) % buckets
+            val next = ((kickPeakBin + d + 1) % buckets + buckets) % buckets
+            if (foldAttack[idx] >= maxAtk * 0.25 && foldAttack[idx] >= foldAttack[prev] && foldAttack[idx] >= foldAttack[next]) {
+                initialAtkOffset = d
+                break
+            }
+        }
+
+        // 4. Step backward up to 18 ms from the attack peak to the 20% foot of the rising front.
+        val atkIdx = ((kickPeakBin + initialAtkOffset) % buckets + buckets) % buckets
+        val peakAmp = max(foldAmp[atkIdx], foldAmp[(atkIdx + 1) % buckets])
+        val thresh = preFloor + 0.20 * max(0.0, peakAmp - preFloor)
+        var footOffset = initialAtkOffset.toDouble()
+        val maxStepBack = min((fineFps * 0.018).roundToInt(), searchBack + initialAtkOffset + 2)
+        for (step in 0..maxStepBack) {
+            val o = initialAtkOffset - step
+            val b0 = ((kickPeakBin + o - 1) % buckets + buckets) % buckets
+            val b1 = ((kickPeakBin + o) % buckets + buckets) % buckets
+            val a0 = foldAmp[b0]
+            val a1 = foldAmp[b1]
+            if (a1 >= thresh && a0 <= thresh && a1 > a0) {
+                val frac = ((thresh - a0) / (a1 - a0)).coerceIn(0.0, 1.0)
+                // Bin midpoints sit at (o - 0.5) and (o + 0.5); map a crisp bin-0 edge directly to sample 0.
+                footOffset = o - 0.5 + frac
+                break
+            }
+        }
+        var a = kickPeakBin + footOffset
+        a -= floor(a / period) * period
+        return a
+    }
+
+    /**
+     * Folds the whole stretch onto one beat and finds the leading attack of the kick
+     * for direct energy-array estimates (unit tests).
      */
     private fun anchor(env: DoubleArray, period: Double): Double {
         val bins = ceil(period).toInt()

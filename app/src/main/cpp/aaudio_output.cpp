@@ -158,6 +158,7 @@ struct StreamCtx {
     int32_t sampleRate = 48000;
     int32_t channels = 2;
     bool isFloat = true;
+    int32_t profile = 0; // 0=direct, 1=usb, 2=bluetooth
     int32_t burstFrames = 192;
     int32_t capacityFrames = 1920;
     int32_t maxTargetFrames = 1536;
@@ -213,6 +214,11 @@ static aaudio_data_callback_result_t onData(
 
     ctx->callbacks++;
     if (ctx->callbacks == 8) {
+        int32_t actualBuf = gApi.getBufferSizeInFrames(stream);
+        if (actualBuf > ctx->floorFrames) {
+            aaudio_result_t set = gApi.setBufferSizeInFrames(stream, ctx->floorFrames);
+            if (set > 0) __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
+        }
         ctx->xRunAtStart = gApi.getXRunCount(stream);
         ctx->lastXRun = ctx->xRunAtStart;
     } else if (ctx->callbacks > 8 && (ctx->callbacks & 7) == 0) {
@@ -245,18 +251,18 @@ static aaudio_data_callback_result_t onData(
                 if (set > 0) __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
             }
         }
+    }
 
-        if ((ctx->callbacks & 31) == 0) {
-            int64_t framePos = 0;
-            int64_t timeNs = 0;
-            if (gApi.getTimestamp(stream, CLOCK_MONOTONIC, &framePos, &timeNs) == AAUDIO_OK) {
-                int64_t now = monotonicNs();
-                int64_t heard = framePos + (now - timeNs) * ctx->sampleRate / 1000000000LL;
-                int64_t written = gApi.getFramesWritten(stream);
-                int64_t ms = (written - heard) * 1000 / ctx->sampleRate;
-                if (ms >= 1 && ms <= 999) {
-                    __atomic_store_n(&ctx->latencyMs, static_cast<int32_t>(ms), __ATOMIC_RELAXED);
-                }
+    if (ctx->callbacks >= 8 && (ctx->callbacks & 7) == 0) {
+        int64_t framePos = 0;
+        int64_t timeNs = 0;
+        if (gApi.getTimestamp(stream, CLOCK_MONOTONIC, &framePos, &timeNs) == AAUDIO_OK) {
+            int64_t now = monotonicNs();
+            int64_t heard = framePos + (now - timeNs) * ctx->sampleRate / 1000000000LL;
+            int64_t written = gApi.getFramesWritten(stream);
+            int64_t ms = (written - heard) * 1000 / ctx->sampleRate;
+            if (ms >= 1 && ms <= 999) {
+                __atomic_store_n(&ctx->latencyMs, static_cast<int32_t>(ms), __ATOMIC_RELAXED);
             }
         }
     }
@@ -304,6 +310,7 @@ Java_io_github_timotheegrollier_flx4pocket_AAudioNative_nativeOpen(
     jboolean isFloat,
     jint sharingMode,
     jint usage,
+    jint profile,
     jintArray metricsOut
 ) {
     if (!ensureApiLoaded()) return 0;
@@ -323,6 +330,7 @@ Java_io_github_timotheegrollier_flx4pocket_AAudioNative_nativeOpen(
     ctx->midDisconnect = midDisconnect;
     ctx->directBuf = directPtr;
     ctx->maxBufFrames = maxBufFrames;
+    ctx->profile = profile;
 
     AAudioStreamBuilder* builder = nullptr;
     if (gApi.createStreamBuilder(&builder) != AAUDIO_OK || !builder) {
@@ -363,11 +371,22 @@ Java_io_github_timotheegrollier_flx4pocket_AAudioNative_nativeOpen(
     int32_t actualDevId = gApi.getDeviceId(stream);
     ctx->burstFrames = maxVal<int32_t>(16, gApi.getFramesPerBurst(stream));
     ctx->capacityFrames = maxVal<int32_t>(ctx->burstFrames * 2, gApi.getBufferCapacityInFrames(stream));
-    ctx->maxTargetFrames = minVal<int32_t>(ctx->capacityFrames, maxVal<int32_t>(ctx->burstFrames * 6, ctx->sampleRate / 25)); // ~40 ms ceiling
+    const bool btProfile = (profile == 2);
+    const bool directLowLat = (profile == 0 && actualPerf == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    const int32_t maxCeil = btProfile
+        ? maxVal<int32_t>(ctx->burstFrames * 4, ctx->sampleRate / 12)
+        : maxVal<int32_t>(ctx->burstFrames * 6, ctx->sampleRate / 25);
+    ctx->maxTargetFrames = minVal<int32_t>(ctx->capacityFrames, maxCeil);
 
-    // Target 2 hardware bursts (~8-10 ms when burst = 4-5 ms); at tiny USB bursts (< 128), start at ~6-8 ms.
-    int32_t minInitial = maxVal<int32_t>(ctx->burstFrames * 2, ctx->sampleRate / 160);
-    int32_t wanted = minVal<int32_t>(ctx->capacityFrames, ((minInitial + ctx->burstFrames - 1) / ctx->burstFrames) * ctx->burstFrames);
+    // Bluetooth & low-latency direct start on 1 burst (~4 ms floor) to avoid inflating already-sufficient periods;
+    // USB / fallback keep 2 hardware bursts (~8-10 ms on USB) for solid glitch-free headroom.
+    const int32_t initialBursts = (btProfile || directLowLat) ? 1 : 2;
+    const int32_t minMsDiv = (btProfile || directLowLat) ? 250 : 160;
+    int32_t minInitial = maxVal<int32_t>(ctx->burstFrames * initialBursts, ctx->sampleRate / minMsDiv);
+    int32_t wanted = minVal<int32_t>(
+        ctx->capacityFrames,
+        ((minInitial + ctx->burstFrames - 1) / ctx->burstFrames) * ctx->burstFrames
+    );
     aaudio_result_t tuned = gApi.setBufferSizeInFrames(stream, wanted);
     int32_t curBuf = tuned > 0 ? tuned : gApi.getBufferSizeInFrames(stream);
     __atomic_store_n(&ctx->curBufferFrames, curBuf, __ATOMIC_RELAXED);

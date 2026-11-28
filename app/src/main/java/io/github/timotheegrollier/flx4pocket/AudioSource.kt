@@ -138,17 +138,32 @@ class AudioSource(context: Context, private val uri: Uri) : PcmSource {
             var inputDone = false
             var outputDone = false
             var nextPtsUs = 0L
+            var basePtsUs = -1L
+            var sequentialFrame = 0L
+            var postSeek = false
 
             while (running) {
                 if (track?.complete == true) break // the whole track is in memory now
                 val seekUs = seekRequestUs.getAndSet(NO_SEEK)
                 if (seekUs != NO_SEEK) {
-                    // PREVIOUS_SYNC: decoding starts at or before the target, and
-                    // the ring drops what precedes it, so there is no silent gap.
-                    extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                    codec.flush()
-                    ring.reset(frameAt(seekUs))
-                    nextPtsUs = seekUs
+                    if (seekUs == 0L) {
+                        extractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        codec.flush()
+                        ring.reset(0L)
+                        sequentialFrame = 0L
+                        nextPtsUs = 0L
+                        basePtsUs = -1L
+                        postSeek = false
+                    } else {
+                        val anchorPts = if (basePtsUs >= 0L) basePtsUs else 0L
+                        // PREVIOUS_SYNC: decoding starts at or before the target, and
+                        // the ring drops what precedes it, so there is no silent gap.
+                        extractor.seekTo(seekUs + anchorPts, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        codec.flush()
+                        ring.reset(frameAt(seekUs))
+                        nextPtsUs = seekUs
+                        postSeek = true
+                    }
                     inputDone = false
                     outputDone = false
                 }
@@ -173,10 +188,18 @@ class AudioSource(context: Context, private val uri: Uri) : PcmSource {
                         val frames = layout.frames(info.size)
                         if (stereo.size < frames * 2) stereo = FloatArray(frames * 2)
                         layout.toStereo(buffer, frames, stereo)
-                        // Some decoders report 0 for every buffer after the first.
-                        val ptsUs = if (info.presentationTimeUs > 0L) info.presentationTimeUs else nextPtsUs
-                        nextPtsUs = ptsUs + frames * 1_000_000L / sampleRate
-                        ring.write(frameAt(ptsUs), stereo, frames)
+                        if (!postSeek) {
+                            if (basePtsUs < 0L) basePtsUs = info.presentationTimeUs.coerceAtLeast(0L)
+                            ring.write(sequentialFrame, stereo, frames)
+                            sequentialFrame += frames
+                        } else {
+                            // Compensate container/encoder initial PTS offset so PcmRing matches TrackBuffer & BpmAnalyzer sample-for-sample.
+                            val base = basePtsUs.coerceAtLeast(0L)
+                            val rawPtsUs = if (info.presentationTimeUs > 0L) info.presentationTimeUs - base else nextPtsUs
+                            val ptsUs = rawPtsUs.coerceAtLeast(0L)
+                            nextPtsUs = ptsUs + frames * 1_000_000L / sampleRate
+                            ring.write(frameAt(ptsUs), stereo, frames)
+                        }
                     }
                     codec.releaseOutputBuffer(index, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true

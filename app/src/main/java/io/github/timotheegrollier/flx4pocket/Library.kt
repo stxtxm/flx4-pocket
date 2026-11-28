@@ -262,8 +262,8 @@ class AnalysisCache(context: Context) {
     private fun key(track: Track): String = "${track.uri}|${track.lastModified}"
 
     private companion object {
-        const val GRID = "|grid4"
-        const val LEGACY_GRID = "|grid3"
+        const val GRID = "|grid5"
+        const val LEGACY_GRID = "|grid4"
         const val INFO = "|info"
         const val KEY = "|key"
     }

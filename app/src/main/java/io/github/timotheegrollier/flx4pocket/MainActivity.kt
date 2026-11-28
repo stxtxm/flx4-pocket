@@ -826,7 +826,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 else message = "This deck cannot sync — load a track"
             }
         }
-        onMain {
+        onMainUi {
             message?.let(::toast)
             updateLeds() // the button answers at once, not on the next screen refresh
         }
@@ -834,7 +834,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onMaster(deck: Int) {
         engine.setMasterDeck(deck)
-        onMain {
+        onMainUi {
             toast("Deck ${DECK_NAMES[deck]} is the sync master")
             updateLeds()
         }
@@ -900,6 +900,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         ui.sendMessage(Message.obtain(ui) { try { block() } finally { queued.decrementAndGet() } }.apply { isAsynchronous = true })
     }
 
+    /** UI-only main-thread work (LEDs, views, toasts) that does not touch Deck state or stall [direct]. */
+    private fun onMainUi(block: () -> Unit) {
+        if (Looper.myLooper() === Looper.getMainLooper()) return block()
+        ui.sendMessage(Message.obtain(ui, block).apply { isAsynchronous = true })
+    }
+
     /** Controller actions still waiting for the main thread. */
     private val queued = AtomicInteger()
 
@@ -915,7 +921,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             Flx4Button.CUE -> direct { if (down) d?.cueDown() else d?.cueUp() }
             Flx4Button.JOG_TOUCH -> direct { if (down) d?.scratchBegin() else d?.scratchEnd() }
             Flx4Button.PLAY -> if (down && d != null) direct {
-                if (d.hasTrack()) d.togglePlay() else onMain { onLoadRequest(deck) }
+                if (d.hasTrack()) d.togglePlay() else onMainUi { onLoadRequest(deck) }
             }
             Flx4Button.FX_CHANNEL -> onMain {
                 // A three-position switch: CH1, CH2, or both for the master.
@@ -934,7 +940,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             }
             else -> if (down) onMain { onPress(deck, d, button) }
         }
-        onMain { answer(deck) }
+        onMainUi { answer(deck) }
     }
 
     /** The FLX4's LEDs answer a control at once, and the screen on its next frame, not on its next refresh. */
@@ -1080,7 +1086,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             d.padUp(mode, pad)
         }
         }
-        onMain {
+        onMainUi {
             if (down && mode == Deck.PAD_HOT_CUE) onCuesChanged(deck)
             answer(deck)
         }

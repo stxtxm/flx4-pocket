@@ -993,8 +993,8 @@ class Deck(val index: Int) {
                 // keeps its own speed and place. A settled loop is different: rekordbox keeps it
                 // on the master's beat too, so it must still be aligned, or its first kick never
                 // lands on the master's.
-                val holding = cuePreview || scratching || nudge != 0.0 || abs(jogBend) > 1e-3 ||
-                    abs(searchBend) > 1e-3 || adjusting || rolling
+                val holding = cuePreview || scratching || nudge != 0.0 || abs(jogBend) > 3e-3 ||
+                    abs(searchBend) > 3e-3 || adjusting || rolling
                 var preserveKick = false
                 if (syncLaunchPending) {
                     syncLaunchPending = false
@@ -1004,7 +1004,9 @@ class Deck(val index: Int) {
                         val err = beatError(syncMaster)
                         val waitBeats = when {
                             err <= 0.0 -> -err
-                            err > 0.04 / own -> periodInSlaveBeats - err
+                            // Tight 3 ms (~0.006 beat) immediate launch tolerance; past that, quantize cleanly
+                            // to the next master beat so human latency never produces a double-kick flam.
+                            err > 0.006 / own -> periodInSlaveBeats - err
                             else -> 0.0
                         }
                         if (waitBeats > 0.0) {
@@ -1409,16 +1411,16 @@ class Deck(val index: Int) {
          * 0.7.6 halved the block size, which had silently halved the nudge per tick; the time
          * constant keeps the pre-0.7.6 strength at any block size.
          */
-        private const val JOG_BEND_TAU = 0.026
-        private const val JOG_BEND_PER_TICK = 0.045
-        private const val JOG_BEND_MAX = 0.5
+        private const val JOG_BEND_TAU = 0.045
+        private const val JOG_BEND_PER_TICK = 0.048
+        private const val JOG_BEND_MAX = 0.65
 
         /**
          * SHIFT + jog: 20 ms of track per tick when paused (one turn searches 14.4 s, ten times
          * faster than the plain jog); playing, a fast bend that reaches 3x speed on a quick turn.
          */
         const val SEARCH_TICK_SECONDS = 0.02
-        private const val SEARCH_BEND_PER_TICK = 0.2
+        private const val SEARCH_BEND_PER_TICK = 0.16
         private const val SEARCH_BEND_MAX = 2.0
 
         /** Crossfade on a jump (hot cue, loop, seek): 3 ms, enough to avoid a click. */

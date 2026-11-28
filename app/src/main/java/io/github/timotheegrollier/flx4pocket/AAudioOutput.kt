@@ -26,6 +26,7 @@ internal object AAudioNative {
         isFloat: Boolean,
         sharingMode: Int,
         usage: Int,
+        profile: Int,
         metricsOut: IntArray
     ): Long
 
@@ -60,13 +61,14 @@ internal class AAudioOutput(
         val lowLatency: Boolean get() = performanceMode == PERF_LOW_LATENCY
         val exclusive: Boolean get() = sharingMode == SHARING_EXCLUSIVE
         val burstMs: Double get() = framesPerBurst * 1000.0 / sampleRate.coerceAtLeast(8000)
+        val bufferMs: Double get() = bufferFrames * 1000.0 / sampleRate.coerceAtLeast(8000)
 
         fun score(): Double {
             val perfScore = if (lowLatency) 10_000.0 else 0.0
             val shareScore = if (exclusive) 2_000.0 else 0.0
             val quadBonus = if (channels >= 4) 100.0 else 0.0
             val floatBonus = if (isFloat) 5.0 else 0.0
-            return perfScore + shareScore + quadBonus + floatBonus - burstMs * 20.0
+            return perfScore + shareScore + quadBonus + floatBonus - bufferMs * 12.0 - burstMs * 16.0
         }
     }
 
@@ -89,12 +91,13 @@ internal class AAudioOutput(
         sampleRate: Int,
         isFloat: Boolean,
         sharingMode: Int,
-        usage: Int
+        usage: Int,
+        profile: Int = PROFILE_DIRECT
     ): Metrics? {
         if (!AAudioNative.loaded) return null
         val out = IntArray(9)
         val h = AAudioNative.nativeOpen(
-            this, directBuffer, maxFrames, deviceId, channels, sampleRate, isFloat, sharingMode, usage, out
+            this, directBuffer, maxFrames, deviceId, channels, sampleRate, isFloat, sharingMode, usage, profile, out
         )
         if (h == 0L) return null
         return Metrics(
@@ -160,6 +163,9 @@ internal class AAudioOutput(
         const val PERF_LOW_LATENCY = 12
         const val USAGE_MEDIA = 1
         const val USAGE_GAME = 14
+        const val PROFILE_DIRECT = 0
+        const val PROFILE_USB = 1
+        const val PROFILE_BLUETOOTH = 2
 
         val isSupported: Boolean get() = AAudioNative.loaded
     }
