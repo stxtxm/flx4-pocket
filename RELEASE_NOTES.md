@@ -1,9 +1,12 @@
-FLX4 Pocket 0.7.6
+FLX4 Pocket 0.7.7
 
-Lower block granularity without reverting dropout safety:
+Library browse fix and a first, tighter SYNC + quantize pass:
 
-- 128-frame blocks (2.7 ms at 48 kHz) instead of 256.
-- Keep two-burst start on USB / two blocks elsewhere; do NOT reintroduce 0.7.4 one-burst dropouts.
-- MAX_BUFFER_BLOCKS=12 on 128 keeps same total underrun safety margin.
-- Underrun growth + shrink-back, min-priority scans, no headphones-cue work when no headphones output remain.
-- Periodic library scans no-op when folder contents are unchanged.
+- Library: the controller selection no longer jumps back to the top on auto-refresh; it stays on
+  the same track (URI match), with stable row IDs and a visible highlighted row.
+- Changing folder still starts on the first track.
+- SYNC + Q: snaps the deck onto its own beat before locking to the master, and removes the 2 %
+  soft-correction deadband so it lands on the kick.
+- Audio buffering unchanged from 0.7.6 (128-frame blocks, dropout-safe two-burst start).
+
+More beat-sync work is planned after this build is checked on hardware.

@@ -464,6 +464,8 @@ class Deck(val index: Int) {
         syncEnabled = true
         jogBend = 0.0 // a push just before SYNC must not be kept as a nudge
         nudge = 0.0 // neither must a held tempo-nudge button from just before SYNC
+        // Q on SYNC snaps the deck onto its own grid before phase is locked to the master.
+        if (quantize) seekToInternal(snap(positionSec))
         return true
     }
 
@@ -806,9 +808,11 @@ class Deck(val index: Int) {
                 // beat comes back by itself once it is released.
                 val holding = cuePreview || scratching || nudge != 0.0 || abs(jogBend) > 1e-3 ||
                     loopActive || rolling
-                if (!holding && abs(error) > ALIGN_BEATS) {
+                val alignBeats = if (quantize) 0.0 else ALIGN_BEATS
+                if (!holding && abs(error) > alignBeats) {
                     // Too far to bring back with the tempo: onto the master's beat at once,
                     // crossfaded like any jump. Closer than that the tempo holds it, without a click.
+                    // With Q, no 2 % soft-correction deadband: land on the kick itself.
                     val shift = beatShift(syncMaster) * rate
                     if (stretching) landOnCursor() else if (tailLeft == 0) startTail(cursor, JUMP_FADE)
                     cursor += shift

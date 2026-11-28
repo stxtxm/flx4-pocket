@@ -1004,6 +1004,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         if (visibleTracks.isEmpty()) return
         selectedTrack = (selectedTrack + step).coerceIn(0, visibleTracks.size - 1)
         trackAdapter.notifyDataSetChanged()
+        libraryList.setSelection(selectedTrack)
         libraryList.smoothScrollToPosition(selectedTrack)
     }
 
@@ -1364,11 +1365,15 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         selectedFolder = position
         folderAdapter.notifyDataSetChanged()
         filterTracks()
+        selectedTrack = if (visibleTracks.isEmpty()) -1 else 0
+        trackAdapter.notifyDataSetChanged()
     }
 
     private fun filterTracks() {
         val query = librarySearch.text.toString().trim()
         val row = folderRows.getOrNull(selectedFolder)
+        val previousUri = visibleTracks.getOrNull(selectedTrack)?.uri?.toString()
+        val previousPosition = selectedTrack
         val list = row?.playlist?.let { name ->
             val byUri = tracks.associateBy { it.uri.toString() }
             playlists[name].orEmpty().mapNotNull { byUri[it] } // in play order
@@ -1377,7 +1382,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         if (sortByBpm) visibleTracks = visibleTracks.sortedBy(::bpmOf) // unanalysed tracks last
         if (sortByBpm) sortButton.tint(getColor(R.color.accent), getColor(R.color.on_accent))
         else sortButton.tint(getColor(R.color.panel_alt), getColor(R.color.text))
-        selectedTrack = if (visibleTracks.isEmpty()) -1 else 0
+        // Keep the controller cursor on the same track; a periodic scan or tag refresh must not jump to top.
+        selectedTrack = when {
+            visibleTracks.isEmpty() -> -1
+            previousUri != null -> visibleTracks.indexOfFirst { it.uri.toString() == previousUri }
+                .takeIf { it >= 0 } ?: previousPosition.coerceIn(0, visibleTracks.size - 1)
+            else -> previousPosition.coerceIn(0, visibleTracks.size - 1)
+        }
         trackAdapter.notifyDataSetChanged()
         libraryEmpty.visibility = if (tracks.isEmpty()) View.VISIBLE else View.GONE
         libraryInfo.text = when {
@@ -1472,7 +1483,8 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private inner class TrackAdapter : BaseAdapter() {
         override fun getCount(): Int = visibleTracks.size
         override fun getItem(position: Int): Any = visibleTracks[position]
-        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getItemId(position: Int): Long =
+            visibleTracks.getOrNull(position)?.uri?.toString()?.hashCode()?.toLong() ?: position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val view = convertView ?: layoutInflater.inflate(R.layout.row_track, parent, false)

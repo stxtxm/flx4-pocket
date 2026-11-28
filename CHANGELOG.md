@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.7
+
+Library browse cursor fix and a first, tighter `SYNC` + quantize pass.
+
+### Fixed
+
+- **Library browse:** the controller selection no longer jumps back to the top when the library
+  auto-refreshes (periodic scan, tag/key analysis, folder refresh). The cursor stays on the same
+  track (matched by URI), rows have stable IDs, and the browse knob uses `setSelection` before
+  `smoothScrollToPosition` so the highlighted row is always visible. Changing folder still starts
+  at the first track.
+
+### Changed
+
+- **SYNC + Q:** when quantize is on, `SYNC` first snaps the deck onto its own beat, then locks
+  phase to the master; the 2 % soft-correction deadband is removed so the deck lands on the
+  kick instead of easing into it. More sync work to follow.
+
 ## 0.7.6
 
 Lower block granularity **without** reverting dropout safety.
