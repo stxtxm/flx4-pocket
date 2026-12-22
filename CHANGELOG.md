@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.10.0
+
+### Added
+
+- **Automatic Bluetooth offset calibration** (AUDIO → Calibrer avec le micro…): the engine
+  mixes 3 short 2.5 kHz tone bursts (1 s apart) into the master without recording them;
+  `BluetoothCalibration` records the phone microphone for 3.6 s and
+  `BluetoothCalibrator.estimateOffsetMs` finds each burst arrival with a Goertzel detector,
+  subtracts the delay Android reports and sets the slider (0–600 ms) to the median. Manual
+  slider kept as fallback. RECORD_AUDIO permission asked only on tap.
+- **Key Shift**: `Deck.keyShift` (-12..+12 semitones, UI -6..+6 on long-press KEY). The WSOLA
+  grains read at `ratio * 2^(shift/12)` while the cursor keeps the tempo, so the key changes
+  without changing speed; shown in the header and next to the pitch; reset on load.
+- **Smart Fader and curves** (SETTINGS → Mixage): `AudioEngine.smartFader` swaps the bass
+  with the crossfader through a 140 Hz split per deck (`Deck.bassScale`); `channelCurve`
+  (0 smooth v², 1 linear, 2 sharp v³) and `crossfaderCurve` (0 equal power, 1 sharp cut,
+  2 linear) in `MixerMath`; persisted.
+- **Harmonic match** (`MATCH` in the library): `MusicalKeys.harmonic` (same key, ±1 Camelot
+  step, relative major/minor) and `MusicalKeys.tempoMatch` (±6 %, half or double) filter the
+  list against the master deck's key and tempo.
+- **Manual grid anchor and tempo fit** (long-press a loaded track): `Deck.anchorGridHere()`
+  moves beat 1 to the playhead; `Deck.fitGridToHere()` refits the BPM from beat 1 to a later
+  beat and saves it in the analysis cache.
+
+### Changed
+
+- **Release workflow**: a manual run on `main` reads `versionName` from `app/build.gradle`
+  and creates the `v<version>` tag if missing before building and publishing, so one click
+  publishes the in-app update.
+
 ## 0.9.0
 
 ### Added

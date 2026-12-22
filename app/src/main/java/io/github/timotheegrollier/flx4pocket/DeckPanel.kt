@@ -31,6 +31,8 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
         fun onTap(deck: Int)
         /** Hot cues or memory cues changed: save them with the track. */
         fun onCuesChanged(deck: Int)
+        /** Long press on KEY: pick a key shift in semitones for this deck. */
+        fun onKeyShift(deck: Int)
 
         /** The empty deck was tapped. */
         fun onLoadRequest(deck: Int)
@@ -152,6 +154,10 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
         tempo.onChange = { deck.setTempoNormalized((it - 0.5) * 2.0) }
         range.setOnClickListener { deck.cycleTempoRange() }
         key.setOnClickListener { deck.keyLock = !deck.keyLock }
+        key.setOnLongClickListener {
+            host.onKeyShift(index)
+            true
+        }
 
         TAB_MODES.forEachIndexed { i, mode ->
             tabs[i].text = TAB_LABELS[i]
@@ -264,7 +270,8 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
             listOfNotNull(
                 "ANALYSING".takeIf { analysing },
                 "MASTER".takeIf { isMaster && hasTrack },
-                "SMART CFX".takeIf { deck.smartCfx }
+                "SMART CFX".takeIf { deck.smartCfx },
+                (if (deck.keyShift > 0) "KEY +${deck.keyShift}" else "KEY ${deck.keyShift}").takeIf { deck.keyShift != 0 }
             ).joinToString("") { "  $it  " }
         )
         val tempoBpm = deck.effectiveBpm()
@@ -281,7 +288,8 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
             1 -> "▼"
             else -> ""
         }
-        pitch.show(arrow + String.format(Locale.US, "%+.1f%%", (deck.tempoRate * deck.syncFactor - 1.0) * 100.0))
+        val shiftLabel = if (deck.keyShift != 0) String.format(Locale.US, "  K%+d", deck.keyShift) else ""
+        pitch.show(arrow + String.format(Locale.US, "%+.1f%%", (deck.tempoRate * deck.syncFactor - 1.0) * 100.0) + shiftLabel)
         pitch.setTextColor(if (takeover == 0) textDim else fxColor)
         range.show(if (deck.tempoRange >= 0.5) "WIDE" else "±${(deck.tempoRange * 100).toInt()}%")
         style(key, deck.keyLock)

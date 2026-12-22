@@ -658,6 +658,56 @@ class MainActivityTest {
     }
 
     @Test
+    fun `MATCH keeps only tracks in a compatible key and tempo with the master deck`() {
+        val activity = launch().get()
+        val master = activity.engine.decks[0]
+        loadDemoTrack(master, "Master", "", bpm = 124.0, at = 0.0)
+        master.setKey(MusicalKey(9, true, 1.0)) // 8A
+        val cache = AnalysisCache(activity)
+        fun track(name: String, bpm: Double, key: MusicalKey): Track =
+            Track(Uri.parse("content://test/$name"), name, 0L, "Music").also {
+                cache.put(it, BpmAnalyzer.Result(bpm, 0.0, 2.0, 240.0))
+                cache.putMusicalKey(it, key)
+            }
+        val near = track("near.mp3", 124.0, MusicalKey(4, true, 1.0)) // 9A, same tempo
+        val wrongKey = track("wrong-key.mp3", 124.0, MusicalKey(1, false, 1.0)) // 10B-ish, unrelated
+        val wrongTempo = track("wrong-tempo.mp3", 90.0, MusicalKey(9, true, 1.0)) // 8A, 90 vs 124
+        activity.setLibrary(listOf(near, wrongKey, wrongTempo))
+        val list = activity.findViewById<android.widget.ListView>(R.id.library_list)
+        assertEquals(3, list.adapter.count)
+        activity.findViewById<View>(R.id.library_match).performClick()
+        assertEquals("only the compatible track stays", 1, list.adapter.count)
+        assertEquals("near.mp3", (list.adapter.getItem(0) as Track).name)
+        activity.findViewById<View>(R.id.library_match).performClick()
+        assertEquals("the filter switches off", 3, list.adapter.count)
+    }
+
+    @Test
+    fun `mixer curves and Smart Fader are restored at launch`() {
+        RuntimeEnvironment.getApplication().getSharedPreferences("flx4-preferences", 0)
+            .edit().putInt("channel_curve", 2).putInt("cross_curve", 1).putBoolean("smart_fader", true).commit()
+        val engine = launch().get().engine
+        assertEquals(2, engine.channelCurve)
+        assertEquals(1, engine.crossfaderCurve)
+        assertTrue(engine.smartFader)
+    }
+
+    @Test
+    fun `a long press on KEY chooses the deck key shift`() {
+        val activity = launch().get()
+        val deck = activity.engine.decks[0]
+        activity.onKeyShift(0)
+        val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        assertTrue("the key shift dialog opens", dialog != null && dialog.isShowing)
+        deck.keyShift = 2
+        refresh(activity)
+        val pitch = activity.findViewById<View>(R.id.deck_a).findViewById<TextView>(R.id.deck_pitch)
+        assertTrue("the shift shows next to the pitch: ${pitch.text}", pitch.text.contains("K+2"))
+        val state = activity.findViewById<View>(R.id.wave_a).findViewById<TextView>(R.id.wave_state)
+        assertTrue("and in the header: ${state.text}", state.text.contains("KEY +2"))
+    }
+
+    @Test
     fun `the Bluetooth offset is restored at launch`() {
         RuntimeEnvironment.getApplication().getSharedPreferences("flx4-preferences", 0)
             .edit().putInt("bt_offset_ms", 250).commit()

@@ -9,19 +9,32 @@ import kotlin.math.tanh
 
 object MixerMath {
 
-    /** Squared fader curve gives a usable resolution at the bottom of the throw. */
-    fun faderGain(value: Float): Float {
+    /**
+     * Channel fader gain. [curve] 0 is the smooth squared curve, 1 linear, 2 sharp (cubic):
+     * smooth gives fine control near the bottom, sharp cuts earlier and reaches full level sooner.
+     */
+    fun faderGain(value: Float, curve: Int = 0): Float {
         val v = value.coerceIn(0f, 1f)
-        return v * v
+        return when (curve) {
+            1 -> v
+            2 -> v * v * v
+            else -> v * v
+        }
     }
 
     /**
-     * Equal-power crossfader. [crossfader] is 0 for deck A, 1 for deck B.
+     * Crossfader gain. [crossfader] is 0 for deck A, 1 for deck B. [curve] 0 is the equal-power
+     * blend, 1 a sharp cut (each deck full on its half, dropping fast at the centre) for
+     * scratching, 2 linear (constant gain, a dip in level at the centre).
      */
-    fun crossGain(crossfader: Float, deckIndex: Int): Float {
+    fun crossGain(crossfader: Float, deckIndex: Int, curve: Int = 0): Float {
         val x = crossfader.coerceIn(0f, 1f)
         val weight = if (deckIndex == 0) 1f - x else x
-        return sin(weight * (PI / 2.0)).toFloat()
+        return when (curve) {
+            1 -> sin((weight * 2f).coerceAtMost(1f) * (PI / 2.0)).toFloat()
+            2 -> weight
+            else -> sin(weight * (PI / 2.0)).toFloat()
+        }
     }
 
     /**

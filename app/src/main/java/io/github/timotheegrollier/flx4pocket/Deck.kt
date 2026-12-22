@@ -97,6 +97,21 @@ class Deck(val index: Int) {
     @Volatile
     var keyLock: Boolean = false
 
+    /**
+     * Key shift in semitones (-12..+12): the track plays in another key at its own tempo.
+     * Done by the keylock time-stretch, so the playhead keeps the tempo while the grains read
+     * faster or slower by 2^(shift/12). Reset on load.
+     */
+    @Volatile
+    var keyShift: Int = 0
+        set(value) {
+            field = value.coerceIn(-12, 12)
+        }
+
+    /** Low-band gain from the engine's Smart Fader bass swap (1 = untouched). */
+    @Volatile
+    var bassScale: Float = 1f
+
     /** Pitch bend held from the touch UI, as a fraction of speed (e.g. 0.04). */
     @Volatile
     var nudge: Double = 0.0
@@ -202,6 +217,9 @@ class Deck(val index: Int) {
     private val highR = Biquad()
     private val filterL = Biquad()
     private val filterR = Biquad()
+    private val bassL = Biquad()
+    private val bassR = Biquad()
+    private var lastBassDb = Double.NaN
     private var lastLowDb = Double.NaN
     private var lastMidDb = Double.NaN
     private var lastHighDb = Double.NaN
@@ -259,6 +277,8 @@ class Deck(val index: Int) {
         key = null
         waveform = null
         playing = false
+        keyShift = 0
+        bassScale = 1f
         cursor = 0.0
         positionSec = 0.0
         grid = BeatGrid()
@@ -619,6 +639,48 @@ class Deck(val index: Int) {
     fun phase(): Double = if (grid.valid) grid.phase(positionSec) else 0.0
 
     fun effectiveBpm(): Double = if (grid.valid) grid.bpm * tempoRate * syncFactor else 0.0
+
+    /**
+     * Moves beat 1 of the grid to the playhead, keeping the tempo. Use it on a track whose
+     * grid locks to a hat or to a lead-in: the DJ parks the deck on a real beat and calls this.
+     */
+    @Synchronized
+    fun anchorGridHere(): Boolean {
+        if (!grid.valid) return false
+        grid = grid.copy(anchorSec = positionSec)
+        gridConfidence = max(gridConfidence, 1.3)
+        gridTapped = true
+        gridPhaseChecked = grid.anchorSec
+        syncPhaseOffset = 0.0
+        return true
+    }
+
+    /**
+     * Fits the tempo from beat 1 to the playhead: the DJ anchors a beat near the start with
+     * [anchorGridHere], then parks the deck on a later beat (say 32 beats on) and calls this.
+     * The average beat length between the two points replaces the analysed BPM, so a grid that
+     * drifted and wandered off the kick is re-fitted from two real beats. Returns the new BPM,
+     * or 0 when the move is too small or the result out of range.
+     */
+    @Synchronized
+    fun fitGridToHere(): Double {
+        if (!grid.valid) return 0.0
+        val beat = grid.secondsPerBeat()
+        val beats = (positionSec - grid.anchorSec) / beat
+        val count = beats.roundToLong()
+        if (count < 4 || abs(beats - count) > 0.45) return 0.0 // not on a beat, or too close to be accurate
+        val span = positionSec - grid.anchorSec
+        if (span <= 0.0) return 0.0
+        val fitted = count * 60.0 / span
+        if (fitted < 40.0 || fitted > 300.0) return 0.0
+        if (abs(fitted - grid.bpm) < 0.01) return 0.0
+        grid = BeatGrid(fitted, grid.anchorSec)
+        gridConfidence = max(gridConfidence, 2.0)
+        gridTapped = true
+        gridPhaseChecked = grid.anchorSec
+        syncPhaseOffset = 0.0
+        return fitted
+    }
 
     /** Position in beats from the grid anchor, 0 without a grid. */
     fun beatPosition(): Double =
@@ -1212,7 +1274,9 @@ class Deck(val index: Int) {
         val durationFrames = durationSec * rate
 
         // Keylock: grains read at the track's own pitch while the playhead moves at `step`.
-        val stretch = keyLock && playing && !scratching
+        // Key shift changes that pitch: the grains read 2^(semitones/12) faster or slower.
+        val pitchFactor = if (keyShift != 0) 2.0.pow(keyShift / 12.0) else 1.0
+        val stretch = (keyLock || keyShift != 0) && playing && !scratching
         if (stretch != stretching) {
             if (stretch) {
                 grainPos = Math.rint(cursor)
@@ -1222,6 +1286,8 @@ class Deck(val index: Int) {
             }
             stretching = stretch
         }
+        // Source frames per output frame of the grains and of the fading tail.
+        val grainRate = ratio * pitchFactor
 
         updateFilters()
         val gain = MixerMath.trimGain(trim)
@@ -1245,7 +1311,7 @@ class Deck(val index: Int) {
                 cursor = wrapStart + (cursor - wrapStart) % wrapLength
                 if (!src.hasFrame(cursor)) src.seek(cursor / rate)
             }
-            if (stretching && grainLeft <= 0) startGrain(src, ratio)
+            if (stretching && grainLeft <= 0) startGrain(src, grainRate)
             if (!src.sampleFrame(if (stretching) grainPos else cursor, sample)) {
                 // Not decoded yet: output silence and hold the position.
                 outL[i] = 0f
@@ -1270,12 +1336,17 @@ class Deck(val index: Int) {
                 val heard = src.sampleFrame(tailPos, sample)
                 l = l * (1.0 - w) + if (heard) sample[0] * w else 0.0
                 r = r * (1.0 - w) + if (heard) sample[1] * w else 0.0
-                tailPos += ratio
+                tailPos += if (stretching) grainRate else ratio
                 tailLeft--
             }
 
             var left = highL.process(midL.process(lowL.process(l)))
             var right = highR.process(midR.process(lowR.process(r)))
+            // Smart Fader bass swap: a low shelf ducks the bass, leaving mids and highs alone.
+            if (bassScale != 1f) {
+                left = bassL.process(left)
+                right = bassR.process(right)
+            }
             if (!filterBypass) {
                 left = filterL.process(left)
                 right = filterR.process(right)
@@ -1285,7 +1356,7 @@ class Deck(val index: Int) {
             i++
 
             if (stretching) {
-                grainPos += ratio
+                grainPos += grainRate
                 grainLeft--
             }
             cursor += step
@@ -1406,10 +1477,17 @@ class Deck(val index: Int) {
         midL.reset(); midR.reset()
         highL.reset(); highR.reset()
         filterL.reset(); filterR.reset()
+        bassL.reset(); bassR.reset()
     }
 
     private fun updateFilters() {
         val fs = outputRate.toDouble()
+        val bassDb = if (bassScale < 1f) 20.0 * kotlin.math.log10(bassScale.coerceAtLeast(0.001f).toDouble()) else 0.0
+        if (bassDb != lastBassDb) {
+            lastBassDb = bassDb
+            bassL.setLowShelf(fs, BASS_SWAP_CUTOFF_HZ, bassDb)
+            bassR.setLowShelf(fs, BASS_SWAP_CUTOFF_HZ, bassDb)
+        }
         val lowDb = MixerMath.eqDecibels(eqLow)
         if (lowDb != lastLowDb) {
             lowL.setLowShelf(fs, 120.0, lowDb)
@@ -1544,6 +1622,9 @@ class Deck(val index: Int) {
         const val SEARCH_TICK_SECONDS = 0.02
         private const val SEARCH_BEND_PER_TICK = 0.16
         private const val SEARCH_BEND_MAX = 2.0
+
+        /** Smart Fader bass swap splits the deck at this frequency. */
+        private const val BASS_SWAP_CUTOFF_HZ = 140.0
 
         /** Crossfade on a jump (hot cue, loop, seek): 3 ms, enough to avoid a click. */
         private const val JUMP_FADE = 128

@@ -357,6 +357,12 @@
                     android:text="BPM ↑" />
 
                 <TextView
+                    android:id="@+id/library_match"
+                    style="@style/Btn.Wrap"
+                    android:contentDescription="Show tracks in a compatible key and tempo"
+                    android:text="MATCH" />
+
+                <TextView
                     android:id="@+id/library_playlist"
                     style="@style/Btn.Wrap"
                     android:contentDescription="New playlist"

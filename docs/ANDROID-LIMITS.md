@@ -150,7 +150,11 @@ different key under the same application id.
   usable for scratching or jog cueing; to mix, listen on the FLX4. From 0.9.0,
   the **Bluetooth offset** slider in AUDIO (0-600 ms) adds the speaker's delay
   to the waveforms and to TAP; it is only counted while the output is
-  Bluetooth.
+  Bluetooth. From 0.10.0, **Calibrer avec le micro…** measures that delay by
+  playing three clicks and listening with the phone microphone (RECORD_AUDIO
+  asked on tap). The microphone adds its own capture delay of about 10-20 ms and
+  room noise can hide a click, so the result is a good starting point, not a
+  lab measurement: the manual slider remains the fallback.
 - The waveforms are drawn that reported delay behind the mixer, and on
   Android 13+ ahead by the time a frame takes to reach the screen, so the beat
   under the playhead is the beat being heard when it is seen. On Bluetooth the
@@ -167,7 +171,9 @@ different key under the same application id.
   from the background). On Android 13+ its notification only shows if
   notifications are allowed for the app; the service runs either way. It stops
   after ten minutes without playback or recording.
-- **Beat grid.** The analysis assumes one tempo for the whole track and folds
+- **Beat grid.** From 0.10.0 a loaded track's long-press menu moves beat 1 to the
+  playhead and refits the BPM between beat 1 and a later beat. The analysis
+  assumes one tempo for the whole track and folds
   it into one octave between 70 and 180 BPM: a 185 BPM track shows 92.5, a
   60 BPM one 120, and an 80 BPM one stays 80. Sync treats half and double as
   one tempo, so an 80 BPM grid syncs to a 160 BPM master without changing the

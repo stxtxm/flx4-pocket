@@ -16,6 +16,10 @@
          music (44.1 kHz): no resampling, and the low-latency path. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
+    <!-- Automatic Bluetooth offset calibration: the microphone listens to the test clicks
+         played through the speaker. Asked only when the DJ taps "Calibrate". -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- Playback continues with the screen off or another app in front. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />

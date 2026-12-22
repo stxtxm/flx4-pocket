@@ -49,6 +49,31 @@ object MusicalKeys {
     class Analysis(val key: MusicalKey?)
 
     /**
+     * Harmonic match on the Camelot wheel: the same key, a neighbour (±1 around the wheel,
+     * 1 and 12 included) in the same letter, or the relative major/minor (same number).
+     */
+    fun harmonic(a: MusicalKey?, b: MusicalKey?): Boolean {
+        if (a == null || b == null) return false
+        val ca = a.camelot
+        val cb = b.camelot
+        val na = ca.dropLast(1).toIntOrNull() ?: return false
+        val nb = cb.dropLast(1).toIntOrNull() ?: return false
+        if (na == nb) return true
+        if (a.minor != b.minor) return false
+        val diff = kotlin.math.abs(na - nb)
+        return diff == 1 || diff == 11
+    }
+
+    /** Tempo match: within [tolerance] (6 % by default), or at half or double time. */
+    fun tempoMatch(bpmA: Double, bpmB: Double, tolerance: Double = 0.06): Boolean {
+        if (!(bpmA > 0.0) || !(bpmB > 0.0)) return false
+        for (factor in doubleArrayOf(0.5, 1.0, 2.0)) {
+            if (kotlin.math.abs(bpmB * factor - bpmA) <= bpmA * tolerance) return true
+        }
+        return false
+    }
+
+    /**
      * Decodes [uri] and estimates its key. Blocking; run it on a worker thread.
      * [stop] is polled between blocks; a stopped analysis returns null.
      */

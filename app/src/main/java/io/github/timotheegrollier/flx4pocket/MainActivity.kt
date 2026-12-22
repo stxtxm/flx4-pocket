@@ -1,5 +1,6 @@
 package io.github.timotheegrollier.flx4pocket
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -7,6 +8,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.Color
@@ -115,6 +117,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private var browseFolders = false
     private var sortByBpm = false
     private lateinit var sortButton: TextView
+    /** MATCH: only show tracks in a compatible key and tempo with the master deck. */
+    private var matchMaster = false
+    private lateinit var matchButton: TextView
+    /** True while the microphone listens for the Bluetooth calibration clicks. */
+    private var calibrating = false
+    private var calibrationPending: (() -> Unit)? = null
 
     /** Playlists by name, in creation order: track URIs in play order. */
     private val playlists = LinkedHashMap<String, MutableList<String>>()
@@ -224,6 +232,9 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         engine = AudioEngine(this)
         engine.splitCue = preferences.getBoolean(PREF_SPLIT, false)
         engine.bluetoothOffsetMs = preferences.getInt(PREF_BT_OFFSET_MS, 0).coerceIn(0, BT_OFFSET_MAX_MS)
+        engine.channelCurve = preferences.getInt(PREF_CHANNEL_CURVE, 0).coerceIn(0, 2)
+        engine.crossfaderCurve = preferences.getInt(PREF_CROSS_CURVE, 0).coerceIn(0, 2)
+        engine.smartFader = preferences.getBoolean(PREF_SMART_FADER, false)
         library = Library(this)
         cache = AnalysisCache(this)
         work = Executors.newFixedThreadPool(4)
@@ -524,6 +535,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         sortButton.setOnClickListener {
             sortByBpm = !sortByBpm
             filterTracks()
+        }
+        matchButton = findViewById(R.id.library_match)
+        matchButton.setOnClickListener {
+            matchMaster = !matchMaster
+            filterTracks()
+            if (matchMaster && visibleTracks.isEmpty()) toast("Aucune piste compatible: charge une piste, attends la clé et le BPM") 
         }
         loadPlaylists()
         findViewById<View>(R.id.library_close).setOnClickListener { showLibrary(false) }
@@ -858,6 +875,17 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         val track = loadedTracks[deck] ?: return
         cache.putHotCues(track, engine.decks[deck].hotCues)
         cache.putMemoryCues(track, engine.decks[deck].memoryCues)
+    }
+
+    /** Long press on KEY: pick the key shift of this deck, in semitones. */
+    override fun onKeyShift(deck: Int) {
+        val d = engine.decks[deck]
+        val values = (-6..6).toList()
+        val labels = values.map { when { it == 0 -> "0 (original)"; it > 0 -> "+$it"; else -> "$it" } }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Key shift Deck ${DECK_NAMES[deck]} (semitones)")
+            .setItems(labels) { _, which -> d.keyShift = values[which] }
+            .show()
     }
 
     private fun toggleSmartCfx() {
@@ -1386,6 +1414,27 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             if (analysis.bpm * 2.0 <= 300.0) {
                 actions.add("Double the BPM (${bpmLabel(analysis.bpm * 2.0)})" to { setTrackBpm(track, analysis, 2.0) })
             }
+            // Manual grid anchors: park the loaded deck on a real beat and move beat 1 here,
+            // then park it on a later beat (4 or more on) and fit the tempo between the two.
+            val onDeck = loadedTracks.indexOfFirst { it == track }
+            if (onDeck >= 0) {
+                val name = DECK_NAMES[onDeck]
+                actions.add("Grille: beat 1 ici (Deck $name)" to {
+                    if (engine.decks[onDeck].anchorGridHere()) {
+                        cache.put(track, BpmAnalyzer.Result(deckResultBpm(onDeck), gridAnchor(onDeck), engine.decks[onDeck].gridConfidence, engine.decks[onDeck].durationSec))
+                        filterTracks()
+                        toast("Beat 1 placé sur le playhead du Deck $name")
+                    } else toast("Cette piste n'a pas encore de grille BPM")
+                })
+                actions.add("Grille: caler le BPM sur ce playhead (Deck $name)" to {
+                    val fitted = engine.decks[onDeck].fitGridToHere()
+                    if (fitted > 0.0) {
+                        cache.put(track, BpmAnalyzer.Result(fitted, gridAnchor(onDeck), engine.decks[onDeck].gridConfidence, engine.decks[onDeck].durationSec))
+                        filterTracks()
+                        toast("BPM ajusté à ${bpmLabel(fitted)}")
+                    } else toast("Place le Deck $name sur un beat, 4 temps ou plus après le beat 1, sans t'éloigner trop de la grille")
+                })
+            }
         }
         if (track.folder == Library.ADDED_FILES) actions.add("Remove from the library…" to { confirmRemove(track.name, listOf(track)) })
         else actions.add("Remove from the library…" to { confirmHide(track) })
@@ -1394,6 +1443,9 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
             .show()
     }
+
+    private fun deckResultBpm(index: Int): Double = engine.decks[index].grid.bpm
+    private fun gridAnchor(index: Int): Double = engine.decks[index].grid.anchorSec
 
     /** Rewrites the grid of [track] in the cache at another octave, tab and loaded deck included. */
     private fun setTrackBpm(track: Track, analysis: BpmAnalyzer.Result, factor: Double) {
@@ -1486,10 +1538,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             val byUri = tracks.associateBy { it.uri.toString() }
             playlists[name].orEmpty().mapNotNull { byUri[it] } // in play order
         } ?: tracks.filter { Library.inFolder(it.folder, row?.path.orEmpty()) }
-        visibleTracks = list.filter { matchesSearch(it, query) }
+        val pool = if (matchMaster) list.filter(::matchesMaster) else list
+        visibleTracks = pool.filter { matchesSearch(it, query) }
         if (sortByBpm) visibleTracks = visibleTracks.sortedBy(::bpmOf) // unanalysed tracks last
         if (sortByBpm) sortButton.tint(getColor(R.color.accent), getColor(R.color.on_accent))
         else sortButton.tint(getColor(R.color.panel_alt), getColor(R.color.text))
+        if (matchMaster) matchButton.tint(getColor(R.color.accent), getColor(R.color.on_accent))
+        else matchButton.tint(getColor(R.color.panel_alt), getColor(R.color.text))
         // Keep the controller cursor on the same track; a periodic scan or tag refresh must not jump to top.
         selectedTrack = when {
             visibleTracks.isEmpty() -> -1
@@ -1503,7 +1558,22 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             tracks.isEmpty() -> "No music yet"
             visibleTracks.size == tracks.size -> "${tracks.size} tracks"
             else -> "${visibleTracks.size} of ${tracks.size}"
-        }
+        } + if (matchMaster) " · match" else ""
+    }
+
+    /**
+     * MATCH filter: the track's key is a Camelot neighbour of the master deck's key and its
+     * tempo is within 6 % (or half / double). A track whose key is still unknown only needs
+     * the tempo to match; an unanalysed track drops out.
+     */
+    private fun matchesMaster(track: Track): Boolean {
+        val deck = engine.decks[engine.masterDeckIndex]
+        val masterBpm = deck.effectiveBpm().takeIf { it > 0.0 } ?: deck.grid.bpm.takeIf { it > 0.0 } ?: return true
+        val bpm = cache.get(track)?.bpm ?: return false
+        if (!MusicalKeys.tempoMatch(masterBpm, bpm)) return false
+        val masterKey = deck.key ?: return true
+        val key = cache.musicalKey(track) ?: return true
+        return MusicalKeys.harmonic(masterKey, key)
     }
 
     /**
@@ -1840,6 +1910,17 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         colorField("Mids", PREF_WAVEFORM_MID, DEFAULT_WAVE_MID)
         colorField("Aigus", PREF_WAVEFORM_HIGH, DEFAULT_WAVE_HIGH)
 
+        section("Mixage")
+        check("Smart Fader (échange de basses avec le crossfader)", PREF_SMART_FADER, false) { engine.smartFader = it }
+        slider("Courbe des faders (0 doux, 1 linéaire, 2 net)", PREF_CHANNEL_CURVE, 0f, 0f, 2f) {
+            engine.channelCurve = it.roundToInt().coerceIn(0, 2)
+            preferences.edit().putInt(PREF_CHANNEL_CURVE, engine.channelCurve).apply()
+        }
+        slider("Courbe du crossfader (0 fondu, 1 coupure nette, 2 linéaire)", PREF_CROSS_CURVE, 0f, 0f, 2f) {
+            engine.crossfaderCurve = it.roundToInt().coerceIn(0, 2)
+            preferences.edit().putInt(PREF_CROSS_CURVE, engine.crossfaderCurve).apply()
+        }
+
         section("Audio")
         content.addView(TextView(this).apply {
             text = "Ouvrir les réglages audio, sortie, niveaux et headphones"
@@ -1919,7 +2000,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             textSize = 13f
         }
         content.addView(btLabel)
-        content.addView(SeekBar(this).apply {
+        val btBar = SeekBar(this).apply {
             max = BT_OFFSET_MAX_MS
             progress = engine.bluetoothOffsetMs.coerceIn(0, BT_OFFSET_MAX_MS)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -1931,11 +2012,20 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 override fun onStartTrackingTouch(seekBar: SeekBar) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar) {}
             })
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        content.addView(btBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         content.addView(TextView(this).apply {
-            text = "Only on a Bluetooth output. Waveforms and TAP go ahead by this delay to line up " +
-                "with the speaker. Start around 200 ms, look at a kick on screen, listen to the beat " +
-                "from the speaker, and move the slider until the two line up."
+            text = "Calibrer avec le micro…"
+            setTextColor(getColor(R.color.text))
+            textSize = 14f
+            setPadding(0, pad / 2, 0, pad / 2)
+            setOnClickListener { startCalibration(btLabel, btBar) }
+        })
+        content.addView(TextView(this).apply {
+            text = "Only on a Bluetooth output. Calibrate: pause the decks and turn the speaker on; the app " +
+                "plays 3 short clicks, listens with the phone microphone and sets the offset by itself. " +
+                "If the room is too noisy, move the slider by hand: look at a kick on screen, listen " +
+                "to the beat from the speaker, and line the two up."
             setTextColor(getColor(R.color.text_dim))
             textSize = 12f
         })
@@ -1961,6 +2051,60 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             .show()
     }
 
+    // ---------------------------------------------------------------------
+    // Automatic Bluetooth offset calibration
+    // ---------------------------------------------------------------------
+
+    /** Button in AUDIO: check the output and the microphone permission, then measure. */
+    private fun startCalibration(label: TextView, bar: SeekBar) {
+        if (calibrating) {
+            toast("Calibration déjà en cours…")
+            return
+        }
+        if (!engine.outputIsBluetooth) {
+            toast("Choisis d'abord une sortie Bluetooth (liste des sorties ci-dessus)")
+            return
+        }
+        val run = { calibrate(label, bar) }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            calibrationPending = run
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+            return
+        }
+        run()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_MIC) return
+        val pending = calibrationPending
+        calibrationPending = null
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) pending?.invoke()
+        else toast("Micro refusé: règle le curseur Bluetooth à la main")
+    }
+
+    /** Records the microphone while the engine clicks through the speaker; sets the slider. */
+    private fun calibrate(label: TextView, bar: SeekBar) {
+        calibrating = true
+        label.text = "Bluetooth offset: écoute du clic… (coupe la musique)"
+        work.execute {
+            val result = runCatching { BluetoothCalibration.measure(engine) }.getOrNull()
+            ui.post {
+                calibrating = false
+                if (result == null) {
+                    label.text = "Bluetooth offset: ${engine.bluetoothOffsetMs} ms"
+                    toast("Aucun clic entendu: monte le volume, approche le micro, ou règle à la main")
+                    return@post
+                }
+                engine.bluetoothOffsetMs = result
+                preferences.edit().putInt(PREF_BT_OFFSET_MS, result).apply()
+                bar.progress = result
+                label.text = "Bluetooth offset: $result ms (mesuré)"
+                toast("Délai Bluetooth mesuré: $result ms")
+            }
+        }
+    }
+
     private fun describe(device: AudioDeviceInfo): String {
         val kind = when (device.type) {
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
@@ -1980,7 +2124,11 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         const val REQ_FOLDER = 41
         const val REQ_FILES = 42
         const val REQ_RECORDING_TREE = 43
+        const val REQ_MIC = 44
         const val PREFS = "flx4-preferences"
+        const val PREF_CHANNEL_CURVE = "channel_curve"
+        const val PREF_CROSS_CURVE = "cross_curve"
+        const val PREF_SMART_FADER = "smart_fader"
         const val PREF_FOLDER = "folder" // up to 0.4: the one music folder
         const val PREF_FOLDERS = "folders"
         const val PREF_FILES = "files"

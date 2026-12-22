@@ -123,6 +123,31 @@ class AudioEngine(context: Context) {
     /** Delay from the mixer to the ears, in ms: what the waveforms draw ahead by and TAP removes. */
     val heardLatencyMs: Int get() = heardLatencyMs(latencyMs, outputIsBluetooth, bluetoothOffsetMs)
 
+    /** Fader curves: 0 smooth (v²), 1 linear, 2 sharp (v³). */
+    @Volatile
+    var channelCurve: Int = 0
+    /** Crossfader curves: 0 blend (equal power), 1 sharp cut, 2 linear. */
+    @Volatile
+    var crossfaderCurve: Int = 0
+    /** Smart Fader: the crossfader also swaps the bass between the decks. */
+    @Volatile
+    var smartFader: Boolean = false
+
+    /** True while calibration bursts are being mixed into the master, one every [BluetoothCalibrator.CLICK_INTERVAL_MS]. */
+    @Volatile
+    private var calibrationActive = false
+    private val calLock = Any()
+    private val calTimes = LongArray(BluetoothCalibrator.CLICKS)
+    private var calCount = 0
+    // Audio thread only.
+    private var calToneFrames = 0
+    private var calRampFrames = 1
+    private var calIntervalFrames = 0
+    private var calNextClickFrame = 0
+    private var calTonePos = 0
+    private var calToneLeft = 0
+    private var calClicksLeft = 0
+
     /** Dropouts (underruns) since this output was opened: each one was heard as a click or a gap. */
     @Volatile
     var dropouts: Int = 0
@@ -193,6 +218,34 @@ class AudioEngine(context: Context) {
     fun startRecording(newFile: (part: Int) -> FileChannel) {
         if (recorder == null) recorder = Recorder(sampleRate, BLOCK, newFile = newFile)
     }
+
+    /**
+     * Starts the calibration bursts on the live output. They are mixed into the master (not
+     * recorded, not in the headphones) and their render times are kept for [stopCalibration].
+     */
+    fun startCalibration(): Boolean {
+        if (!running) return false
+        val rate = sampleRate.coerceAtLeast(8000)
+        synchronized(calLock) { calCount = 0 }
+        calToneFrames = max(1, rate * BluetoothCalibrator.TONE_MS / 1000)
+        calRampFrames = max(1, rate * BluetoothCalibrator.RAMP_MS / 1000)
+        calIntervalFrames = rate * BluetoothCalibrator.CLICK_INTERVAL_MS / 1000
+        calToneLeft = 0
+        calTonePos = 0
+        calClicksLeft = BluetoothCalibrator.CLICKS
+        calNextClickFrame = rate * CALIBRATION_LEAD_MS / 1000
+        calibrationActive = true
+        return true
+    }
+
+    /** Stops the bursts and returns the render time (nanoTime) of each one that was actually played. */
+    fun stopCalibration(): LongArray {
+        calibrationActive = false
+        synchronized(calLock) { return calTimes.copyOf(calCount) }
+    }
+
+    /** True while a calibration run still sends bursts. */
+    val calibrating: Boolean get() = calibrationActive
 
     /** Ends the recording and completes its file; returns it for its length and any error. */
     fun stopRecording(): Recorder? = recorder?.also {
@@ -707,6 +760,17 @@ class AudioEngine(context: Context) {
     private fun mixOneBlock(frames: Int, channels: Int, split: Boolean) {
         val deckA = decks[0]
         val deckB = decks[1]
+        val cross = crossfader
+        // Smart Fader swaps the bass with the crossfader: the deck leaving ducks its low band
+        // while the incoming one opens its own, so two kicks never pile up in the middle.
+        if (smartFader) {
+            deckA.bassScale = kotlin.math.cos(cross.coerceIn(0f, 1f) * (Math.PI / 2.0)).toFloat()
+            deckB.bassScale = kotlin.math.sin(cross.coerceIn(0f, 1f) * (Math.PI / 2.0)).toFloat()
+        } else {
+            deckA.bassScale = 1f
+            deckB.bassScale = 1f
+        }
+        val blockStartNs = System.nanoTime()
         handOverTouchedMaster()
         if (!decks[masterDeckIndex].playing && decks[1 - masterDeckIndex].playing &&
             !decks[1 - masterDeckIndex].syncEnabled
@@ -720,9 +784,10 @@ class AudioEngine(context: Context) {
             deckB.render(frames, bL, bR, null)
         }
 
-        val cross = crossfader
-        val gainA = MixerMath.faderGain(deckA.volume) * MixerMath.crossGain(cross, 0)
-        val gainB = MixerMath.faderGain(deckB.volume) * MixerMath.crossGain(cross, 1)
+        val channel = channelCurve
+        val xfade = crossfaderCurve
+        val gainA = MixerMath.faderGain(deckA.volume, channel) * MixerMath.crossGain(cross, 0, xfade)
+        val gainB = MixerMath.faderGain(deckB.volume, channel) * MixerMath.crossGain(cross, 1, xfade)
         val stepA = (gainA - lastGainA) / frames
         val stepB = (gainB - lastGainB) / frames
         val needCue = channels >= 4 || split
@@ -796,20 +861,45 @@ class AudioEngine(context: Context) {
                     recStagingFrames = 0
                 }
             }
+            // Calibration: short tone bursts added to the master only, after the recorder tap,
+            // so the microphone hears exactly this signal through the Bluetooth speaker.
+            var burst = 0f
+            if (calibrationActive) {
+                if (calToneLeft == 0) {
+                    if (calNextClickFrame <= 0 && calClicksLeft > 0) {
+                        calClicksLeft--
+                        calToneLeft = calToneFrames
+                        calTonePos = 0
+                        calNextClickFrame = calIntervalFrames
+                        val whenNs = blockStartNs + i * 1_000_000_000L / sampleRate.coerceAtLeast(1)
+                        synchronized(calLock) { if (calCount < calTimes.size) calTimes[calCount++] = whenNs }
+                    }
+                }
+                if (calNextClickFrame > 0) calNextClickFrame--
+                if (calToneLeft > 0) {
+                    val ramp = min(calTonePos, calToneFrames - calTonePos).coerceAtMost(calRampFrames)
+                    val env = ramp.toFloat() / calRampFrames
+                    val phase = 2.0 * Math.PI * BluetoothCalibrator.TONE_HZ * calTonePos / sampleRate.coerceAtLeast(1)
+                    burst = (kotlin.math.sin(phase) * BluetoothCalibrator.AMPLITUDE * env).toFloat()
+                    calTonePos++
+                    calToneLeft--
+                }
+                if (calClicksLeft == 0 && calToneLeft == 0) calibrationActive = false
+            }
             val o = i * channels
             if (channels == 2 && !split) {
-                mixOutput[o] = left
-                mixOutput[o + 1] = right
+                mixOutput[o] = left + burst
+                mixOutput[o + 1] = right + burst
                 continue
             }
             val phonesL = ((cueL[i] + aL[i] * masterToCue) * (1f - mix) + aL[i] * mix) * phones
             val phonesR = ((cueR[i] + aR[i] * masterToCue) * (1f - mix) + aR[i] * mix) * phones
             if (split) {
-                mixOutput[o] = (left + right) * 0.5f
+                mixOutput[o] = (left + right) * 0.5f + burst
                 mixOutput[o + 1] = MixerMath.softClip((phonesL + phonesR) * 0.5f)
             } else {
-                mixOutput[o] = left
-                mixOutput[o + 1] = right
+                mixOutput[o] = left + burst
+                mixOutput[o + 1] = right + burst
                 mixOutput[o + 2] = MixerMath.softClip(phonesL)
                 mixOutput[o + 3] = MixerMath.softClip(phonesR)
             }
@@ -913,6 +1003,8 @@ class AudioEngine(context: Context) {
         const val FX_MASTER = 2
         private const val BLOCK = 64
         private const val MAX_BUFFER_BLOCKS = 24
+        /** First calibration burst this long after the output stream starts rendering. */
+        private const val CALIBRATION_LEAD_MS = 120
 
         private fun startFrames(rate: Int, target: AudioDeviceInfo?) =
             if (target != null && isUsbSink(target)) 2 * ((rate / 200 + 15) and 15.inv())

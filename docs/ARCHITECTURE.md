@@ -76,6 +76,41 @@ The AUDIO settings slider (0-600 ms, saved as `bt_offset_ms`) sets it. The
 waveforms draw ahead by it (`WaveformView.latency`), TAP removes it, and the
 status line shows the total; other outputs ignore it.
 
+**Automatic Bluetooth calibration.** AUDIO also has **Calibrer avec le micro…**.
+`AudioEngine.startCalibration` mixes three 12 ms 2.5 kHz bursts one second apart
+into the master (not into the recording or the headphones) and stores the
+`nanoTime` of each rendered burst; `BluetoothCalibration.measure` records the
+phone microphone for 3.6 s in mono 16-bit at 44.1 kHz, and
+`BluetoothCalibrator.estimateOffsetMs` finds each burst arrival with a 4 ms
+Goertzel window at the tone frequency, subtracts the delay Android reports and
+returns the median clamped to 0-600 ms. The interval is longer than the whole
+search window, so a burst always belongs to the click just before it. Fewer than
+two bursts heard leaves the slider untouched. The microphone permission is asked
+only when the button is tapped.
+
+**Mixer curves and Smart Fader.** `MixerMath.faderGain(value, curve)` offers the
+smooth squared curve, linear and sharp (cubic); `crossGain(cross, deck, curve)`
+offers equal power, a sharp cut (each deck full on its half) and linear.
+`AudioEngine.smartFader` feeds each deck's `bassScale` from the crossfader
+(equal-power cosine / sine): the deck ducks its bass through an extra 140 Hz
+low-shelf biquad in `Deck.render` (gain 20·log10(bassScale)), leaving mids and
+highs untouched. All three are saved in SETTINGS → Mixage.
+
+**Key Shift.** `Deck.keyShift` (semitones, long-press KEY on screen). The keylock
+grains advance at `ratio * 2^(shift/12)` source frames per output frame while the
+playhead cursor still advances at the tempo, so the key changes and the tempo
+stays. It uses the same WSOLA path as keylock even when KEY is off, and resets
+when a track loads.
+
+**Manual grid fit.** Long-pressing a loaded track offers **Grille: beat 1 ici**
+(`Deck.anchorGridHere`: moves beat 1 to the playhead) and **Grille: caler le BPM
+sur ce playhead** (`Deck.fitGridToHere`: counts the whole beats since beat 1,
+within 0.45 beat of the current grid, and refits the BPM from the span). The new
+grid is saved in the analysis cache and marks the grid as tapped so background
+analysis does not overwrite it. A track whose grid drifted more than about half
+a beat needs a nearer anchor; multi-tempo tracks still need TAP or Halve /
+Double BPM.
+
 **Buffer.** USB AAudio streams start near two hardware bursts (~8–10 ms when
 bursts are 4–5 ms, floored around ~6 ms on tiny USB periods); Bluetooth and
 low-latency direct phone/wired streams start at 1 burst (~4 ms floor on
@@ -313,6 +348,11 @@ rendering their tail for a few seconds after switch-off without taking new
 input. TRANS is phase-locked to the deck's beat position.
 
 ## Waveforms
+
+`MATCH` in the library header keeps only tracks whose key matches the master deck
+on the Camelot wheel (`MusicalKeys.harmonic`: same key, ±1 step, or relative
+major/minor) and whose tempo is within 6 % or half / double
+(`MusicalKeys.tempoMatch`); an unknown key still matches on tempo alone.
 
 `TrackAnalyzer` decodes each track once: `WaveformBuilder` reduces it to 150
 points per second of three peak bands (split at about 200 Hz and 4 kHz), and
