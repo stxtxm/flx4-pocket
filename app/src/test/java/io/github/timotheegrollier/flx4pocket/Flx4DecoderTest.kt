@@ -278,6 +278,7 @@ class Flx4DecoderTest {
         unmapped.clear()
         send(0xB0, 0x7B, 0x00)
         assertEquals(listOf("0xB0 0x7B 0x00"), unmapped)
+    }
 
     @Test
     fun `unknown messages and sysex are ignored`() {
