@@ -28,9 +28,15 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
     private var midiInput: MidiInputPort? = null
     private val outputs = mutableListOf<MidiOutputPort>()
     private var opening = false
+    @Volatile
+    private var closed = false
 
     /** Last value sent per (status, data1), so periodic refreshes send only changes. */
     private val sent = HashMap<Int, Int>()
+
+    private val flushPending = Runnable {
+        synchronized(decoder) { decoder.flushPending() }
+    }
 
     val connected: Boolean get() = device != null
 
@@ -70,11 +76,20 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 boosted = true
             }
-            synchronized(decoder) { decoder.feed(msg, offset, count) }
+            synchronized(decoder) {
+                decoder.feed(msg, offset, count)
+                if (decoder.hasPending()) {
+                    handler.removeCallbacks(flushPending)
+                    handler.postDelayed(flushPending, MSB_FLUSH_MS)
+                } else {
+                    handler.removeCallbacks(flushPending)
+                }
+            }
         }
     }
 
     fun start() {
+        closed = false
         val manager = midiManager ?: return
         try {
             manager.registerDeviceCallback(deviceCallback, handler)
@@ -86,6 +101,8 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
     }
 
     fun close() {
+        closed = true
+        handler.removeCallbacks(flushPending)
         try {
             midiManager?.unregisterDeviceCallback(deviceCallback)
         } catch (_: Exception) {
@@ -111,10 +128,11 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
         val port = midiInput ?: return
         val key = (status shl 8) or data1
         if (sent[key] == data2) return
-        sent[key] = data2
         try {
             port.send(byteArrayOf(status.toByte(), data1.toByte(), data2.toByte()), 0, 3)
+            sent[key] = data2
         } catch (e: Exception) {
+            sent.remove(key)
             Log.w(TAG, "MIDI send failed", e)
         }
     }
@@ -127,6 +145,10 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
                 opening = false
                 if (opened == null) {
                     Log.w(TAG, "openDevice returned null")
+                    return@openDevice
+                }
+                if (closed) {
+                    runCatching { opened.close() }
                     return@openDevice
                 }
                 device = opened
@@ -171,6 +193,7 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
 
     private fun closeDevice() {
         handler.removeCallbacks(keepAlive)
+        handler.removeCallbacks(flushPending)
         outputs.forEach { runCatching { it.close() } }
         outputs.clear()
         runCatching { midiInput?.close() }
@@ -193,6 +216,7 @@ class Flx4Midi(context: Context, private val listener: Flx4Listener) {
     companion object {
         private const val TAG = "Flx4Midi"
         private const val KEEP_ALIVE_MS = 200L
+        private const val MSB_FLUSH_MS = 4L
         private val KEEP_ALIVE = byteArrayOf(
             0xF0.toByte(), 0x00, 0x40, 0x05, 0x00, 0x00, 0x04, 0x05, 0x00, 0x50, 0x02, 0xF7.toByte()
         )

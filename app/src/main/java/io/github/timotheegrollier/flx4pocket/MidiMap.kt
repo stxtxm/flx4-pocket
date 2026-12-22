@@ -23,6 +23,7 @@ object MidiMap {
 
     // Transport and deck notes (channel 0 / 1).
     const val NOTE_PLAY = 0x0B
+    const val NOTE_PLAY_STUTTER = 0x0E // SHIFT + PLAY/PAUSE: play from cue point
     const val NOTE_CUE = 0x0C
     const val NOTE_TO_START = 0x48 // SHIFT + CUE
     const val NOTE_SHIFT = 0x3F
@@ -80,6 +81,7 @@ object MidiMap {
     // Beat FX notes (channel 4; ON/OFF and CH2 select also arrive on channel 5).
     const val NOTE_FX_CH1 = 0x10
     const val NOTE_FX_CH2 = 0x11
+    const val NOTE_FX_MASTER = 0x14 // CH SELECT switch set to MASTER
     const val NOTE_FX_CLEAR = 0x43 // SHIFT + ON/OFF
     const val NOTE_FX_ON = 0x47
     const val NOTE_FX_BEAT_LEFT = 0x4A
@@ -110,7 +112,7 @@ object MidiMap {
     const val CC_BROWSE = 0x40
     const val CC_BROWSE_SHIFT = 0x64
 
-    // Control changes (Beat FX channel 4).
+    // Control changes (Beat FX channel 4; 14-bit MSB at 0x02, LSB at 0x22).
     const val CC_FX_DEPTH = 0x02
 
     const val LSB_OFFSET = 0x20

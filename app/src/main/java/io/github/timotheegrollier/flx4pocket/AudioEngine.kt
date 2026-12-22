@@ -295,6 +295,14 @@ class AudioEngine(context: Context) {
         val touched = master.manualOps != masterOpsSeen
         masterOpsSeen = master.manualOps
         if (!touched || !follower.syncEnabled || !follower.playing) return
+        if (!master.playing) {
+            // The master was paused/stopped while the follower stays on air: release the follower
+            // at its exact playing BPM without secretly leaving Beat Sync armed on the stopped deck.
+            follower.releaseSync()
+            masterDeckIndex = 1 - masterDeckIndex
+            masterOpsSeen = decks[masterDeckIndex].manualOps
+            return
+        }
         // Follow before release: the playing deck still carries its sync factor, so the hand
         // over deck locks onto the speed it is playing at now.
         if (!master.followSync(follower)) return

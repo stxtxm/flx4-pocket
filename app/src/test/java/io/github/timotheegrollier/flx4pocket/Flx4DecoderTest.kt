@@ -11,6 +11,7 @@ import org.junit.Test
 class Flx4DecoderTest {
 
     private val events = ArrayList<String>()
+    private val unmapped = ArrayList<String>()
     private val decoder = Flx4Decoder(object : Flx4Listener {
         override fun onButton(deck: Int, button: Flx4Button, down: Boolean) {
             events += "button $deck $button $down"
@@ -35,6 +36,10 @@ class Flx4DecoderTest {
         override fun onBrowse(delta: Int, shift: Boolean) {
             events += "browse $delta $shift"
         }
+
+        override fun onUnmappedMessage(status: Int, data1: Int, data2: Int) {
+            unmapped += String.format(java.util.Locale.US, "0x%02X 0x%02X 0x%02X", status, data1, data2)
+        }
     })
 
     private fun send(vararg bytes: Int): List<String> {
@@ -47,6 +52,7 @@ class Flx4DecoderTest {
     fun `transport buttons report press and release`() {
         assertEquals(listOf("button 0 PLAY true"), send(0x90, 0x0B, 0x7F))
         assertEquals(listOf("button 0 PLAY false"), send(0x90, 0x0B, 0x00))
+        assertEquals(listOf("button 0 PLAY_STUTTER true"), send(0x90, 0x0E, 0x7F))
         assertEquals(listOf("button 1 CUE true"), send(0x91, 0x0C, 0x7F))
         assertEquals(listOf("button 0 SHIFT true"), send(0x90, 0x3F, 0x7F))
         assertEquals(listOf("button 1 CUE false"), send(0x81, 0x0C, 0x40))
@@ -119,14 +125,15 @@ class Flx4DecoderTest {
     fun `a position repeated by the keep-alive answer is reported once`() {
         assertEquals(listOf("knob -1 CROSSFADER 0.500"), send(0xB6, 0x1F, 0x40, 0x3F, 0x00))
         assertTrue(send(0xB6, 0x1F, 0x40, 0x3F, 0x00).isEmpty())
-        assertEquals(listOf("knob -1 FX_DEPTH 0.504"), send(0xB4, 0x02, 0x40))
+        assertEquals(listOf("knob -1 FX_DEPTH 0.500"), send(0xB4, 0x02, 0x40))
         assertTrue(send(0xB4, 0x02, 0x40).isEmpty())
         assertEquals(listOf("button 0 FX_CHANNEL true"), send(0x94, 0x10, 0x7F))
         assertTrue(send(0x94, 0x10, 0x7F).isEmpty())
+        assertTrue("CH_FX_2 mirror is deduplicated", send(0x95, 0x10, 0x7F).isEmpty())
         assertEquals(listOf("knob -1 CROSSFADER 0.508"), send(0xB6, 0x1F, 0x41))
 
         decoder.reset() // reconnection: the next answer applies again
-        assertEquals(listOf("knob -1 FX_DEPTH 0.504"), send(0xB4, 0x02, 0x40))
+        assertEquals(listOf("knob -1 FX_DEPTH 0.500"), send(0xB4, 0x02, 0x40))
     }
 
     @Test
@@ -226,8 +233,51 @@ class Flx4DecoderTest {
         assertEquals(listOf("button -1 FX_BEAT_RIGHT true"), send(0x94, 0x4B, 0x7F))
         assertEquals(listOf("button 0 FX_CHANNEL true"), send(0x94, 0x10, 0x7F))
         assertEquals(listOf("button 1 FX_CHANNEL false"), send(0x95, 0x11, 0x00))
-        assertEquals(listOf("knob -1 FX_DEPTH 1.000"), send(0xB4, 0x02, 0x7F))
+        assertEquals(listOf("button -1 FX_MASTER true"), send(0x94, 0x14, 0x7F))
+        assertEquals(listOf("knob -1 FX_DEPTH 0.992"), send(0xB4, 0x02, 0x7F))
+        assertEquals(listOf("knob -1 FX_DEPTH 1.000"), send(0xB4, 0x22, 0x7F))
     }
+
+    @Test
+    fun `14-bit MSB waits for LSB after pairing to prevent spikes across 128 boundaries`() {
+        assertEquals(listOf("knob 0 TEMPO 0.500"), send(0xB0, 0x00, 0x40, 0x20, 0x00))
+        // Moving from 8192 (0x40,0x00) to 8191 (0x3F,0x7F): MSB alone must NOT spike to 8064.
+        assertTrue(send(0xB0, 0x00, 0x3F).isEmpty())
+        assertTrue(decoder.hasPending())
+        assertEquals(listOf("knob 0 TEMPO 0.500"), send(0xB0, 0x20, 0x7F))
+        assertTrue(!decoder.hasPending())
+
+        // If a USB packet drops the final LSB, flushPending() delivers it.
+        assertTrue(send(0xB0, 0x00, 0x00).isEmpty())
+        events.clear()
+        decoder.flushPending()
+        assertEquals(listOf("knob 0 TEMPO 0.008"), events.toList())
+    }
+
+    @Test
+    fun `tempo fader maps physical FLX4 top to faster by default and supports Pioneer mode`() {
+        // Default: physical top (0) = +1.0 (faster), center (8192 ± 12) = 0.0, bottom (16383) = -1.0 (slower).
+        assertEquals(1.0, TempoFader.toNormalized(0f, false), 1e-9)
+        assertEquals(0.0, TempoFader.toNormalized(8192f / 16383f, false), 1e-9)
+        assertEquals(0.0, TempoFader.toNormalized(8200f / 16383f, false), 1e-9)
+        assertEquals(-1.0, TempoFader.toNormalized(1f, false), 1e-9)
+        assertEquals(1, TempoFader.takeoverDirection(0.8, 0.0, 0.02, false))  // too high -> ▼
+        assertEquals(-1, TempoFader.takeoverDirection(-0.8, 0.0, 0.02, false)) // too low -> ▲
+        assertEquals(0, TempoFader.takeoverDirection(0.01, 0.0, 0.02, false))
+
+        // Pioneer silkscreen mode: physical top (0) = -1.0, bottom (16383) = +1.0.
+        assertEquals(-1.0, TempoFader.toNormalized(0f, true), 1e-9)
+        assertEquals(0.0, TempoFader.toNormalized(8192f / 16383f, true), 1e-9)
+        assertEquals(1.0, TempoFader.toNormalized(1f, true), 1e-9)
+        assertEquals(-1, TempoFader.takeoverDirection(0.8, 0.0, 0.02, true)) // too low -> ▲
+        assertEquals(1, TempoFader.takeoverDirection(-0.8, 0.0, 0.02, true)) // too high -> ▼
+    }
+
+    @Test
+    fun `unmapped deck and mixer messages are reported to diagnostic callback`() {
+        unmapped.clear()
+        send(0xB0, 0x7B, 0x00)
+        assertEquals(listOf("0xB0 0x7B 0x00"), unmapped)
 
     @Test
     fun `unknown messages and sysex are ignored`() {

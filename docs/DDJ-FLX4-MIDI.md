@@ -23,7 +23,7 @@ Status bytes: deck 1 `0x90`/`0xB0`, deck 2 `0x91`/`0xB1`, Beat FX
 | Control | Type | Address | App behaviour | Mapped |
 | --- | --- | --- | --- | --- |
 | PLAY/PAUSE | Note | `0x0B` | Play / pause; empty deck: open the library for it | yes |
-| SHIFT + PLAY/PAUSE | Note | `0x0E` | — | no |
+| SHIFT + PLAY/PAUSE | Note | `0x0E` | Stutter: jump to the cue point and play immediately | yes |
 | CUE | Note | `0x0C` | CDJ cue: set / preview while held / return and stop | yes |
 | SHIFT + CUE | Note | `0x48` | Jump to track start | yes |
 | SHIFT | Note | `0x3F` | Modifier only: shifted controls send their own notes | yes |
@@ -44,7 +44,7 @@ Status bytes: deck 1 `0x90`/`0xB0`, deck 2 `0x91`/`0xB1`, Beat FX
 | Jog platter, touched | CC | `0x22` | Scratch: relative, `0x40` = still, 720 ticks per turn; the first tick starts the scratch even if the touch note is late | yes |
 | Jog side / vinyl off | CC | `0x21` / `0x23` | Pitch bend while playing; fine positioning, 2.5 ms per tick, when paused | yes |
 | SHIFT + jog | CC | `0x29` | Search: 20 ms per tick when paused, a fast temporary bend while playing (not jumps) | yes |
-| TEMPO | CC | `0x00` + `0x20` | Pitch fader. Its first report after a connection is adopted as the physical position; after that it uses soft takeover (it drives the tempo once it reaches the deck's playing speed). Ignored while the deck is synced, as on Pioneer players: SYNC off keeps the tempo and hands it back. Value 0 is the "−" end (slowest), value 16383 the "+" end (fastest) | yes |
+| TEMPO | CC | `0x00` + `0x20` | Pitch fader. The physical FLX4 sends `0` at the top ("−") and `16383` at the bottom ("+"). By default the app maps up to faster (`+`) and down to slower (`−`), matching the on-screen fader and takeover arrows; `SETTINGS → Mixage → Fader pitch façon Pioneer` restores the hardware silkscreen direction. Includes a tiny centre detent deadband around `8192` and spike-free 14-bit MSB/LSB pairing | yes |
 | TRIM | CC | `0x04` + `0x24` | Trim, unity at centre | yes |
 | EQ HI / MID / LOW | CC | `0x07` / `0x0B` / `0x0F` (+ `0x20`) | −26 / +6 dB shelf / peak / shelf, like a DJM | yes |
 | Channel fader | CC | `0x13` + `0x33` | Channel volume | yes |
@@ -64,7 +64,7 @@ if a mode-button message was missed.
 | KEYBOARD (SHIFT + HOT CUE) | `0x69` | `0x40`–`0x47` | Not supported | decoded |
 | PAD FX 2 (SHIFT + PAD FX 1) | `0x6B` | `0x50`–`0x57` | Hold: low-cut echo 1/2, 1; reverb; flanger; phaser; trans 1/8, 1/4, 1/2 | yes |
 | BEAT LOOP (SHIFT + BEAT JUMP) | `0x6D` | `0x60`–`0x67` | 1/4, 1/2, 1, 2, 4, 8, 16, 32 beats; same pad again exits | yes |
-| KEY SHIFT (SHIFT + SAMPLER) | `0x6F` | `0x70`–`0x77` | Not supported | decoded |
+| KEY SHIFT (SHIFT + SAMPLER) | `0x6F` | `0x70`–`0x77` | −4, −3, −2, −1, +1, +2, +3, +4 semitones; press active pad or SHIFT + pad to reset to 0 | yes |
 
 ## Mixer and browser (channel 7)
 
@@ -73,7 +73,7 @@ if a mode-button message was missed.
 | Crossfader | CC | `0x1F` + `0x3F` | Equal-power crossfade | yes |
 | CFX (filter) CH1 / CH2 | CC | `0x17` / `0x18` (+ `0x20`) | Low-pass left, high-pass right | yes |
 | SMART CFX | Note | `0x00` | Resonant filter + synced echo on both CFX knobs | yes |
-| SMART FADER | Note | `0x01` | Not supported (message shown) | decoded |
+| SMART FADER | Note | `0x01` | Toggle Smart Fader bass swap (persisted; also `S.F` button on screen) | yes |
 | MASTER LEVEL | CC | `0x08` + `0x28` | Master gain | yes |
 | HEADPHONES MIXING | CC | `0x0C` + `0x2C` | Cue ↔ master blend in the headphones | yes |
 | HEADPHONES LEVEL | CC | `0x0D` + `0x2D` | Headphones gain | yes |
@@ -97,8 +97,8 @@ rear switch on MONO): see `docs/ANDROID-LIMITS.md`, section 2.
 | BEAT FX SELECT | Note | `0x63` | Next effect | yes |
 | SHIFT + BEAT FX SELECT | Note | `0x64` | Previous effect | yes |
 | BEAT ◄ / ► | Note | `0x4A` / `0x4B` | Effect time 1/8 … 8 beats | yes |
-| CH SELECT 1 / 2 | Note | ch 5 `0x10` / ch 6 `0x11` | Value = switch state; both on = master | yes |
-| LEVEL/DEPTH | CC | ch 5 `0x02` | Effect depth (7-bit) | yes |
+| CH SELECT 1 / 2 / MASTER | Note | ch 5 `0x10` / `0x11` / `0x14` (also ch 6) | Switch state; `0x14` or both 1 & 2 on = master; deduplicated across ch 5 and ch 6 | yes |
+| LEVEL/DEPTH | CC | ch 5 `0x02` + `0x22` | Effect depth (14-bit with 7-bit fallback) | yes |
 | ON/OFF | Note | `0x47` | Toggle the effect | yes |
 | SHIFT + ON/OFF | Note | `0x43` | Effect off | yes |
 
@@ -118,10 +118,12 @@ Note On to the same address as the control, `0x7F` on and `0x00` off.
 | Pad mode buttons | ch 1/2 `0x1B` `0x1E` `0x20` `0x6B` `0x6D` | Mode selected |
 | Hot-cue pads | pad ch `0x00`–`0x07` | Cue stored |
 | Pad FX pads | pad ch `0x10`–`0x17`, `0x50`–`0x57` | Pad held |
-| Beat-jump pads | pad ch `0x20`–`0x27` | Mode selected |
-| Beat-loop pads | pad ch `0x60`–`0x67` | That loop length is active (also after 4 BEAT, halving or doubling) |
+| BEAT JUMP pads | pad ch `0x20`–`0x27` | Mode selected and a track is loaded |
+| BEAT LOOP pads | pad ch `0x60`–`0x67` | That loop length is active (also after 4 BEAT, halving or doubling) |
+| KEY SHIFT pads | pad ch `0x70`–`0x77` | That semitone shift is active |
 | BEAT FX ON/OFF | ch 5 `0x47` | Blinks on `0x7F` (effect on), steady on `0x00` |
 | SMART CFX | ch 7 `0x00` | Smart CFX on |
+| SMART FADER | ch 7 `0x01` | Smart Fader on |
 | MASTER CUE | ch 7 `0x63` | Master cue on |
 | Channel level meter | CC ch 1/2 `0x02` | Level before the channel fader. Pioneer's bands light 2 green, 2 orange and 1 red LED from 38, 65, 87, 101 and 119; the app sends 51, 76, 94, 110 or 127 for peaks from -24, -12, -6, -3 and 0 dBFS (`MixerMath.ledLevel`) |
 | Jog "track loaded" | ch 16 note `0x00` / `0x01` | A track is loaded; `0x00` then `0x7F` on each load replays the jog animation |
@@ -164,14 +166,22 @@ first answer arrives. Not yet verified on hardware.
   far finer than a finger) and the grid only moves half a beat if the taps
   fall between its beats. Otherwise the grid is rebuilt from the taps.
 
-## Changed in 0.2.0
+## Tempo fader direction history
 
-- **Tempo fader direction**: 0.1.x had it backwards. 0.2.0 to 0.8.5 flipped it the
-  wrong way as well (`rate = 1 − value / 8192`); since then fader up is faster
-  (`rate = value / 8192 − 1`), on the hardware and on screen.
+- On the physical DDJ-FLX4, the tempo fader sends `0` at the top ("−" mark) and
+  `16383` at the bottom ("+" mark).
+- 0.9.0 and 0.10.0 mistakenly switched to `value / 8192 − 1`, which made pushing
+  the fader up *lower* the pitch and pulling it down *raise* the pitch (and
+  flipped the takeover arrows).
+- Now the default maps physical up → faster (`+1`) and physical down → slower
+  (`−1`), with symmetric endpoints, a centre detent deadband at `8192 ± 12`,
+  matching on-screen fader and takeover arrows. A `SETTINGS → Mixage` toggle
+  lets DJs choose the Pioneer silkscreen direction (`−` top / `+` bottom) instead.
 - **Browse knob** is decoded as a two's-complement step (`0x01` / `0x7F`)
   instead of an offset from 64, which scrolled backwards.
-- 14-bit halves are stored per channel; before, deck 1 and deck 2 shared them.
+- 14-bit halves are stored per channel; once a control has both an MSB and an
+  LSB, subsequent MSBs wait for their paired LSB (with a 4 ms fallback flush)
+  to eliminate ±128-step spikes across multiples of 128.
 
 ## Sources
 

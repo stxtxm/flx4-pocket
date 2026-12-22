@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.11.0
+
+### Fixed
+
+- **DDJ-FLX4 tempo fader direction:** corrected the inverted mapping from 0.9.0/0.10.0.
+  On the physical FLX4, `0` is the top ("−") end and `16383` is the bottom ("+") end:
+  pushing the fader up now raises the pitch and pulling it down lowers it by default,
+  matching the on-screen fader and takeover arrows. A tiny centre detent deadband around
+  `8192 ± 12` keeps `0.0%` rock solid. An optional **Fader pitch façon Pioneer** toggle
+  in `SETTINGS → Mixage` restores the hardware silkscreen direction live.
+- **14-bit MSB/LSB spikes eliminated:** once a control has an MSB and an LSB, subsequent
+  MSBs wait for their paired LSB (with a 4 ms fallback flush in `Flx4Midi`), preventing
+  ±128-step jumps when crossing multiples of 128 (such as the tempo fader centre detent).
+- **Beat Sync disabled on track change & no mid-set BPM jumps:**
+  - Loading a new track now releases Beat Sync on the other deck (keeping its exact
+    playing BPM) and moves master to the deck on air, while the loaded deck always starts
+    with Beat Sync off.
+  - Pausing/stopping the sync master frees the playing follower at its exact BPM instead
+    of secretly arming Beat Sync on the stopped deck.
+  - A late background BPM re-analysis that disagrees drastically (> 6 %) releases sync at
+    the playing speed instead of jumping BPM mid-set.
+- **Beat Sync first-kick lock:**
+  - Launching a paused synced deck with Quantize (and no manual jog offset) snaps off any
+    silent lead-in straight onto Beat 1 / the nearest beat before waiting sample-accurately
+    for the master's beat.
+  - `engageSync` uses canonical lock ordering to avoid AB-BA deadlock when both decks
+    press SYNC concurrently, and keeps stopped decks parked on their own beat/kick instead
+    of shifting onto a stopped master's silent lead-in.
+  - `alignGridToKick()` waits until the waveform is complete (or ≥ 45 s decoded), never
+    runs after a manual TAP, and uses a stricter off-beat margin so hats/bass cannot flip
+    a valid `|grid6` kick anchor.
+- **FLX4 transport & reliability fixes:**
+  - `Flx4Midi` only caches sent LED bytes after a successful USB write (retries dropped
+    writes), guards late `openDevice` callbacks after `close()`, and cancels pending MSB
+    flushes on disconnect.
+  - `BEAT_JUMP` pad LEDs stay off on empty decks; `tempoFaders` clear on both connect
+    and disconnect; `instantDouble` (`playAlong`) widens tempo range and copies key shift.
+  - Smoother library browsing with the FLX4 encoder.
+
+### Added
+
+- **Complete DDJ-FLX4 bindings:**
+  - **SHIFT + PLAY/PAUSE** (`0x0E`): stutter / play from cue point.
+  - **SMART FADER** (`0x96 0x01`): toggles Smart Fader bass swap with LED feedback and
+    a compact **S.F** button in the mixer row.
+  - **KEY SHIFT pads** (`0x6F`, `0x70–0x77`): −4..+4 semitones (press active pad or
+    SHIFT + pad to reset), with LED feedback and matching pad labels on screen.
+  - **BEAT FX CH SELECT MASTER** (`0x94 0x14`) and 14-bit **LEVEL/DEPTH** (`0x02`+`0x22`),
+    deduplicated across channels 5 and 6.
+- **Settings & MIDI diagnostics:** discrete curve selectors in `SETTINGS → Mixage`,
+  live **Contrôleur DDJ-FLX4 (diagnostic)** panel showing connection state, last decoded
+  or unmapped MIDI message, and raw tempo fader code; double-tap the pitch `%` label to
+  reset tempo and key shift.
+
 ## 0.10.0
 
 ### Added

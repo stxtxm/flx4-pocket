@@ -524,23 +524,67 @@ class MainActivityTest {
         val deck = activity.engine.decks[0]
         val pitch = activity.findViewById<View>(R.id.deck_a).findViewById<TextView>(R.id.deck_pitch)
         activity.onMidiStatus("DDJ-FLX4 MIDI 1") // a fresh connection
-        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f) // its first report: the fader sits low, at -6 %
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f) // FLX4 sends 0 at top: 0.2 sits UP, at +6 %
         refresh(activity)
-        assertEquals("the deck starts at the speed the hardware shows", 0.94, deck.tempoRate, 1e-5)
-        assertEquals("-6.0%", pitch.text.toString())
+        assertEquals("the deck starts at the speed the hardware shows", 1.06, deck.tempoRate, 1e-5)
+        assertEquals("+6.0%", pitch.text.toString())
 
         deck.setTempoNormalized(0.0) // a touch-screen change moves the deck away from the fader
+        refresh(activity)
+        assertTrue("arrow tells DJ to pull fader down: ${pitch.text}", pitch.text.startsWith("▼"))
         activity.onKnob(0, Flx4Knob.TEMPO, 0.5f) // the fader reaches 0 %: from here it drives the tempo
-        activity.onKnob(0, Flx4Knob.TEMPO, 0.4f)
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.6f) // pulled DOWN below centre: slower
         refresh(activity)
         assertEquals(0.98, deck.tempoRate, 1e-3)
         assertEquals("-2.0%", pitch.text.toString())
 
         deck.setTempoNormalized(0.0)
-        activity.onKnob(0, Flx4Knob.TEMPO, 0.6f) // raised above the centre: faster
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.4f) // pushed UP above centre: faster
         refresh(activity)
         assertEquals(1.02, deck.tempoRate, 1e-3)
         assertEquals("+2.0%", pitch.text.toString())
+    }
+
+    @Test
+    fun `Pioneer tempo fader mode follows hardware silkscreen`() {
+        RuntimeEnvironment.getApplication().getSharedPreferences("flx4-preferences", 0)
+            .edit().putBoolean("tempo_fader_standard", true).commit()
+        val activity = launch().get()
+        val deck = activity.engine.decks[0]
+        activity.onMidiStatus("DDJ-FLX4 MIDI 1")
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f) // near "-" top end -> -6 %
+        assertEquals(0.94, deck.tempoRate, 1e-5)
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.8f) // near "+" bottom end -> +6 %
+        assertEquals(1.06, deck.tempoRate, 1e-5)
+    }
+
+    @Test
+    fun `SMART FADER, FX MASTER and KEY SHIFT pads work from the controller`() {
+        val activity = launch().get()
+        val deck = activity.engine.decks[0]
+        loadDemoTrack(deck, "Track", "", bpm = 124.0, at = 0.0)
+
+        activity.onButton(-1, Flx4Button.SMART_FADER, true)
+        assertTrue(activity.engine.smartFader)
+        refresh(activity)
+        assertEquals(
+            activity.getColor(R.color.accent),
+            activity.findViewById<TextView>(R.id.mixer_smart_fader).backgroundTintList!!.defaultColor
+        )
+
+        activity.onButton(0, Flx4Button.FX_CHANNEL, true)
+        activity.onButton(1, Flx4Button.FX_CHANNEL, false)
+        assertEquals(AudioEngine.FX_DECK_A, activity.engine.fxTarget)
+        activity.onButton(-1, Flx4Button.FX_MASTER, true)
+        assertEquals(AudioEngine.FX_MASTER, activity.engine.fxTarget)
+
+        activity.onPad(0, Deck.PAD_KEY_SHIFT, 6, shift = false, down = true) // +3
+        assertEquals(3, deck.keyShift)
+        refresh(activity)
+        assertEquals(
+            "+3",
+            activity.findViewById<View>(R.id.deck_a).findViewById<TextView>(R.id.deck_pad_6).text.toString()
+        )
     }
 
     @Test
@@ -569,7 +613,7 @@ class MainActivityTest {
         assertEquals(0.7f, engine.decks[0].trim, 1e-6f)
         assertEquals(0.2f, engine.decks[0].eqHigh, 1e-6f)
         assertEquals(0.9f, engine.decks[0].filter, 1e-6f)
-        assertEquals("the tempo fader too", 0.94, engine.decks[0].tempoRate, 1e-5)
+        assertEquals("the tempo fader too", 1.06, engine.decks[0].tempoRate, 1e-5)
         assertEquals(0.4f, engine.decks[1].volume, 1e-6f)
         assertEquals(0.1f, engine.decks[1].filter, 1e-6f)
 
@@ -725,5 +769,49 @@ class MainActivityTest {
         activity.loadFromRow(0, Track(Uri.parse("content://test/next.mp3"), "next.mp3", 0L))
         assertEquals("On Air", deck.title)
         assertTrue(deck.playing)
+    }
+
+    @Test
+    fun `changing a track turns Beat Sync off without changing the playing deck BPM`() {
+        val activity = launch().get()
+        val engine = activity.engine
+        val a = engine.decks[0]
+        val b = engine.decks[1]
+        loadDemoTrack(a, "A", "", bpm = 124.0, at = 10.0)
+        loadDemoTrack(b, "B", "", bpm = 128.0, at = 10.0)
+        a.togglePlay()
+        activity.onSync(0) // A follows B (128 BPM), B is master
+        assertTrue(a.syncEnabled)
+        assertEquals(1, engine.masterDeckIndex)
+        eventually("A plays at B's tempo") { kotlin.math.abs(a.effectiveBpm() - 128.0) < 0.05 }
+        val bpmOnAir = a.effectiveBpm()
+
+        // Load a brand-new track onto B (the stopped master): A must drop sync and keep 128 BPM.
+        activity.loadFromRow(1, Track(Uri.parse("content://test/new.mp3"), "new.mp3", 0L))
+        assertFalse("other deck leaves sync", a.syncEnabled)
+        assertFalse("loaded deck starts with sync off", b.syncEnabled)
+        assertEquals("playing deck becomes master", 0, engine.masterDeckIndex)
+        assertEquals("playing deck kept its exact BPM", bpmOnAir, a.effectiveBpm(), 0.01)
+    }
+
+    @Test
+    fun `pausing the sync master frees the playing follower instead of arming sync on the stopped deck`() {
+        val activity = launch().get()
+        val engine = activity.engine
+        val a = engine.decks[0]
+        val b = engine.decks[1]
+        loadDemoTrack(a, "A", "", bpm = 124.0, at = 10.0)
+        loadDemoTrack(b, "B", "", bpm = 128.0, at = 10.0)
+        a.togglePlay()
+        b.togglePlay()
+        eventually("both decks run") { a.speed > 0.0 && b.speed > 0.0 }
+        activity.onSync(1) // B follows A at 124 BPM
+        eventually("B plays at A's tempo") { kotlin.math.abs(b.effectiveBpm() - 124.0) < 0.05 }
+        val playing = b.effectiveBpm()
+
+        a.pause() // pause the master while B keeps playing on air
+        eventually("B becomes free master") { engine.masterDeckIndex == 1 && !b.syncEnabled }
+        assertFalse("stopped deck must NOT have sync armed secretly", a.syncEnabled)
+        assertEquals("B kept its exact playing BPM", playing, b.effectiveBpm(), 0.01)
     }
 }

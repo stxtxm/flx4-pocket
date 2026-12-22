@@ -89,6 +89,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private lateinit var masterVu: VuView
     private lateinit var crossfader: FaderView
     private lateinit var smartCfx: TextView
+    private lateinit var smartFaderBtn: TextView
     private lateinit var masterCue: TextView
     private lateinit var fxSelect: TextView
     private lateinit var fxBeats: TextView
@@ -160,8 +161,16 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         }
     }
 
-    /** Where each FLX4 tempo fader sits (-1..1, + at the bottom), NaN until it moves. */
+    /** Where each FLX4 tempo fader sits (-1..1, + = faster), NaN until it moves. */
     private val tempoFaders = doubleArrayOf(Double.NaN, Double.NaN)
+    /** Raw 0..1 MIDI value last reported by each FLX4 tempo fader (0 = physical top). */
+    private val rawTempoFaders = floatArrayOf(Float.NaN, Float.NaN)
+    /** False (default): UP = faster. True: Pioneer silkscreen (- at top, + at bottom). */
+    @Volatile
+    private var tempoFaderStandard = false
+    /** Last MIDI event formatted for the diagnostic line in Settings. */
+    @Volatile
+    private var lastMidiEvent = "Aucun message reçu"
 
     /**
      * The first tempo report after a connection is where the physical fader is, not a move
@@ -193,6 +202,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private val taps = Array(2) { ArrayList<Long>() }
     private val lastLoadPress = LongArray(2)
     private val fxChannels = booleanArrayOf(true, true)
+    private var fxMasterSwitch = false
     private var fxBeatIndex = 2 // 1/2 beat
     private var midiName: String? = null
     private var frame = 0
@@ -235,6 +245,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         engine.channelCurve = preferences.getInt(PREF_CHANNEL_CURVE, 0).coerceIn(0, 2)
         engine.crossfaderCurve = preferences.getInt(PREF_CROSS_CURVE, 0).coerceIn(0, 2)
         engine.smartFader = preferences.getBoolean(PREF_SMART_FADER, false)
+        tempoFaderStandard = preferences.getBoolean(PREF_TEMPO_FADER_STANDARD, false)
         library = Library(this)
         cache = AnalysisCache(this)
         work = Executors.newFixedThreadPool(4)
@@ -386,6 +397,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         waves = headers.map { it.findViewById(R.id.wave) }
         val zoom = preferences.getFloat(PREF_ZOOM, 8f).toDouble()
         panels.forEachIndexed { i, panel ->
+            panel.tempoFaderStandard = tempoFaderStandard
             panel.bind(engine.decks[i], accents[i], headers[i], strips[i], this) { seconds ->
                 // Both waveforms share one zoom so their beats stay comparable.
                 waves.forEach { it.visibleSeconds = seconds }
@@ -404,6 +416,8 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
         smartCfx = findViewById(R.id.mixer_smart_cfx)
         smartCfx.setOnClickListener { toggleSmartCfx() }
+        smartFaderBtn = findViewById(R.id.mixer_smart_fader)
+        smartFaderBtn.setOnClickListener { toggleSmartFader() }
         masterCue = findViewById(R.id.mixer_master_cue)
         masterCue.setOnClickListener { engine.masterCue = !engine.masterCue }
 
@@ -733,6 +747,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         fxTarget.show(FX_TARGET_LABELS[engine.fxTarget])
         if (fx.enabled) fxOn.tint(fxColor, dark) else fxOn.tint(idle, text)
         if (engine.decks[0].smartCfx) smartCfx.tint(fxColor, dark) else smartCfx.tint(idle, text)
+        if (engine.smartFader) smartFaderBtn.tint(fxColor, dark) else smartFaderBtn.tint(idle, text)
         if (engine.masterCue) masterCue.tint(fxColor, dark) else masterCue.tint(idle, text)
         waves.forEach { it.latency = engine.heardLatencyMs / 1000.0 }
         val tape = engine.recorder
@@ -794,19 +809,22 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             midi.setLed(index, MidiMap.NOTE_BEAT_JUMP_MODE, mode == Deck.PAD_BEAT_JUMP)
             midi.setLed(index, MidiMap.NOTE_PAD_FX2_MODE, mode == Deck.PAD_FX2)
             midi.setLed(index, MidiMap.NOTE_BEAT_LOOP_MODE, mode == Deck.PAD_BEAT_LOOP)
+            midi.setLed(index, MidiMap.NOTE_KEY_SHIFT_MODE, mode == Deck.PAD_KEY_SHIFT)
             val loopBeats = d.loopBeats()
             for (pad in 0..7) {
                 midi.setPad(index, MidiMap.PAD_BASE_HOT_CUE + pad, mode == Deck.PAD_HOT_CUE && d.hotCues[pad] != null)
                 midi.setPad(index, MidiMap.PAD_BASE_BEAT_LOOP + pad, mode == Deck.PAD_BEAT_LOOP && loopBeats == Deck.LOOP_BEATS[pad])
-                midi.setPad(index, MidiMap.PAD_BASE_BEAT_JUMP + pad, mode == Deck.PAD_BEAT_JUMP)
+                midi.setPad(index, MidiMap.PAD_BASE_BEAT_JUMP + pad, mode == Deck.PAD_BEAT_JUMP && d.hasTrack())
                 midi.setPad(index, MidiMap.PAD_BASE_FX1 + pad, mode == Deck.PAD_FX1 && d.heldFxPad == pad)
                 midi.setPad(index, MidiMap.PAD_BASE_FX2 + pad, mode == Deck.PAD_FX2 && d.heldFxPad == pad)
+                midi.setPad(index, MidiMap.PAD_BASE_KEY_SHIFT + pad, mode == Deck.PAD_KEY_SHIFT && d.keyShift == Deck.KEY_SHIFT_SEMITONES[pad])
             }
             midi.setLevel(index, engine.level(index))
         }
         // The FX ON/OFF LED blinks on 0x7F and stays lit on 0x00.
         midi.setLed(MidiMap.CH_FX, MidiMap.NOTE_FX_ON, engine.beatFx.enabled)
         midi.setLed(MidiMap.CH_MIXER, MidiMap.NOTE_SMART_CFX, engine.decks[0].smartCfx)
+        midi.setLed(MidiMap.CH_MIXER, MidiMap.NOTE_SMART_FADER, engine.smartFader)
         midi.setLed(MidiMap.CH_MIXER, MidiMap.NOTE_MASTER_CUE, engine.masterCue)
     }
 
@@ -893,6 +911,32 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         engine.decks.forEach { it.smartCfx = on }
     }
 
+    private fun toggleSmartFader() {
+        val on = !engine.smartFader
+        engine.smartFader = on
+        preferences.edit().putBoolean(PREF_SMART_FADER, on).apply()
+        toast(if (on) "Smart Fader ON (échange de basses)" else "Smart Fader OFF")
+    }
+
+    private fun updateFxTarget() {
+        engine.fxTarget = when {
+            fxMasterSwitch -> AudioEngine.FX_MASTER
+            fxChannels[0] && !fxChannels[1] -> AudioEngine.FX_DECK_A
+            fxChannels[1] && !fxChannels[0] -> AudioEngine.FX_DECK_B
+            else -> AudioEngine.FX_MASTER
+        }
+    }
+
+    private fun applyTempoFaderDirection(standard: Boolean) {
+        tempoFaderStandard = standard
+        panels.forEach { it.tempoFaderStandard = standard }
+        for (i in 0..1) {
+            if (!rawTempoFaders[i].isNaN()) {
+                tempoFaders[i] = TempoFader.toNormalized(rawTempoFaders[i], standard)
+            }
+        }
+    }
+
     private fun stepFxType(step: Int) {
         val types = FxType.values()
         engine.beatFx.type = types[Math.floorMod(engine.beatFx.type.ordinal + step, types.size)]
@@ -909,13 +953,20 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onMidiStatus(name: String?) {
         midiName = name
+        // Clear cached positions on both connect and disconnect so a reconnect always starts fresh.
+        hardwareTempo.fill(false)
+        tempoFaders.fill(Double.NaN)
+        rawTempoFaders.fill(Float.NaN)
         if (name != null) {
-            // A fresh connection: the first tempo report says where the physical fader is.
-            hardwareTempo.fill(false)
+            lastMidiEvent = "$name connecté"
             toast("$name connected")
         } else {
-            tempoFaders.fill(Double.NaN)
+            lastMidiEvent = "Contrôleur déconnecté"
         }
+    }
+
+    override fun onUnmappedMessage(status: Int, data1: Int, data2: Int) {
+        lastMidiEvent = String.format(Locale.US, "Non mappé: 0x%02X 0x%02X 0x%02X", status, data1, data2)
     }
 
     // Flx4Midi calls these on its MIDI thread, the tests on the main one. What changes the sound is done
@@ -946,20 +997,34 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onButton(deck: Int, button: Flx4Button, down: Boolean) {
         val d = engine.decks.getOrNull(deck)
+        if (down || button == Flx4Button.FX_CHANNEL || button == Flx4Button.FX_MASTER || button == Flx4Button.JOG_TOUCH) {
+            val who = if (deck in 0..1) "DECK ${DECK_NAMES[deck]}" else "MIX"
+            lastMidiEvent = "$who $button ${if (down) "ON" else "OFF"}"
+        }
         when (button) {
             Flx4Button.CUE -> direct { if (down) d?.cueDown() else d?.cueUp() }
             Flx4Button.JOG_TOUCH -> direct { if (down) d?.scratchBegin() else d?.scratchEnd() }
             Flx4Button.PLAY -> if (down && d != null) direct {
                 if (d.hasTrack()) d.togglePlay() else onMainUi { onLoadRequest(deck) }
             }
+            Flx4Button.PLAY_STUTTER -> if (down && d != null) direct {
+                if (d.hasTrack()) d.playFromCue() else onMainUi { onLoadRequest(deck) }
+            }
             Flx4Button.FX_CHANNEL -> onMain {
-                // A three-position switch: CH1, CH2, or both for the master.
-                fxChannels[deck] = down
-                engine.fxTarget = when {
-                    fxChannels[0] && !fxChannels[1] -> AudioEngine.FX_DECK_A
-                    fxChannels[1] && !fxChannels[0] -> AudioEngine.FX_DECK_B
-                    else -> AudioEngine.FX_MASTER
+                // Switch: CH1, CH2, or both for the master.
+                if (deck in 0..1) {
+                    fxChannels[deck] = down
+                    if (down) fxMasterSwitch = false
+                    updateFxTarget()
                 }
+            }
+            Flx4Button.FX_MASTER -> onMain {
+                fxMasterSwitch = down
+                if (down) {
+                    fxChannels[0] = false
+                    fxChannels[1] = false
+                }
+                updateFxTarget()
             }
             Flx4Button.SYNC -> if (down) direct {
                 onSync(deck)
@@ -1015,7 +1080,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             Flx4Button.BROWSE_PRESS -> if (libraryVisible) switchBrowseList() else showLibrary(true)
             Flx4Button.BROWSE_SHIFT_PRESS -> showLibrary(!libraryVisible)
             Flx4Button.SMART_CFX -> toggleSmartCfx()
-            Flx4Button.SMART_FADER -> toast(getString(R.string.not_supported, "Smart Fader"))
+            Flx4Button.SMART_FADER -> toggleSmartFader()
             Flx4Button.MASTER_CUE -> engine.masterCue = !engine.masterCue
             Flx4Button.FX_SELECT -> stepFxType(1)
             Flx4Button.FX_SELECT_PREV -> stepFxType(-1)
@@ -1029,9 +1094,21 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onKnob(deck: Int, knob: Flx4Knob, value: Float) {
         val d = engine.decks.getOrNull(deck)
+        val who = if (deck in 0..1) "DECK ${DECK_NAMES[deck]}" else "MIX"
+        if (knob == Flx4Knob.TEMPO) {
+            val code = Math.round(value.coerceIn(0f, 1f).toDouble() * 16383.0).toInt()
+            val pos = TempoFader.toNormalized(value, tempoFaderStandard)
+            lastMidiEvent = String.format(Locale.US, "%s TEMPO code=%d (%.2f)", who, code, pos)
+        } else {
+            lastMidiEvent = String.format(Locale.US, "%s %s %.3f", who, knob, value)
+        }
         when (knob) {
-            // The fader's low end is its "-" side: 0 is slowest, 1 is fastest.
-            Flx4Knob.TEMPO -> if (d != null) onMain { tempoFader(deck, d, Math.round(value * 16383.0) / 8192.0 - 1.0) } // code 8192: exactly 0 %
+            // Physical FLX4 sends 0 at the top ("-") and 16383 at the bottom ("+").
+            // TempoFader maps up -> faster by default (or Pioneer silkscreen if enabled).
+            Flx4Knob.TEMPO -> if (d != null) onMain {
+                rawTempoFaders[deck] = value
+                tempoFader(deck, d, TempoFader.toNormalized(value, tempoFaderStandard))
+            }
             Flx4Knob.TRIM -> d?.trim = value
             Flx4Knob.EQ_HIGH -> d?.eqHigh = value
             Flx4Knob.EQ_MID -> d?.eqMid = value
@@ -1069,15 +1146,9 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     }
 
     /** Which way the FLX4 tempo fader must move to take over: -1 up, +1 down, 0 in control or unknown. */
-    private fun takeover(index: Int): Int {
-        val hardware = tempoFaders[index]
-        val current = engine.decks[index].tempoPosition
-        return when {
-            hardware.isNaN() || engine.decks[index].syncEnabled || abs(hardware - current) < TAKEOVER -> 0
-            hardware > current -> -1
-            else -> 1
-        }
-    }
+    private fun takeover(index: Int): Int =
+        if (engine.decks[index].syncEnabled) 0
+        else TempoFader.takeoverDirection(tempoFaders[index], engine.decks[index].tempoPosition, TAKEOVER, tempoFaderStandard)
 
     override fun onJog(deck: Int, jog: Flx4Jog, delta: Int) {
         val d = engine.decks[deck]
@@ -1095,10 +1166,10 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     }
 
     override fun onPadMode(deck: Int, mode: Int) = onMain {
+        lastMidiEvent = "DECK ${DECK_NAMES[deck]} PAD_MODE $mode"
         when (mode) {
             Deck.PAD_SAMPLER -> toast(getString(R.string.not_supported, "Sampler"))
             Deck.PAD_KEYBOARD -> toast(getString(R.string.not_supported, "Keyboard mode"))
-            Deck.PAD_KEY_SHIFT -> toast(getString(R.string.not_supported, "Key Shift"))
             else -> engine.decks[deck].padMode = mode
         }
         answer(deck)
@@ -1106,10 +1177,11 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
     override fun onPad(deck: Int, mode: Int, pad: Int, shift: Boolean, down: Boolean) {
         val d = engine.decks[deck]
+        if (down) lastMidiEvent = "DECK ${DECK_NAMES[deck]} PAD m=$mode #$pad${if (shift) " SHIFT" else ""}"
         direct {
         if (down) {
             // The pads play the FLX4's own mode, which it keeps across an app restart: its LEDs follow it.
-            if (mode != d.padMode && mode != Deck.PAD_SAMPLER && mode != Deck.PAD_KEYBOARD && mode != Deck.PAD_KEY_SHIFT) d.padMode = mode
+            if (mode != d.padMode && mode != Deck.PAD_SAMPLER && mode != Deck.PAD_KEYBOARD) d.padMode = mode
             d.padDown(mode, pad, shift)
         } else {
             d.padUp(mode, pad)
@@ -1140,8 +1212,11 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         if (visibleTracks.isEmpty()) return
         selectedTrack = (selectedTrack + step).coerceIn(0, visibleTracks.size - 1)
         trackAdapter.notifyDataSetChanged()
-        libraryList.setSelection(selectedTrack)
-        libraryList.smoothScrollToPosition(selectedTrack)
+        if (abs(selectedTrack - libraryList.firstVisiblePosition) > 12) {
+            libraryList.setSelection(selectedTrack)
+        } else {
+            libraryList.smoothScrollToPosition(selectedTrack)
+        }
     }
 
     private fun switchBrowseList() {
@@ -1617,9 +1692,17 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private fun loadTrack(index: Int, track: Track, onLoaded: (Deck) -> Unit = {}) {
         val token = loadTokens.incrementAndGet(index)
         val deck = engine.decks[index]
+        val other = engine.decks[1 - index]
         val panel = panels[index]
         val stale = { loadTokens.get(index) != token }
+        // Beat Sync is always disabled when changing tracks so a newly loaded track can never
+        // change the BPM of the deck on air; if the other deck was following, keep its current speed.
+        if (other.syncEnabled) other.releaseSync()
+        taps[index].clear()
         deck.clear()
+        if (engine.masterDeckIndex == index && (other.playing || other.hasTrack())) {
+            engine.setMasterDeck(1 - index)
+        }
         midi.setLed(MidiMap.CH_LOADED, index, false) // the jog ring replays its load animation
         loadedTracks[index] = null
         panel.message = "Loading ${track.name}…"
@@ -1910,16 +1993,92 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         colorField("Mids", PREF_WAVEFORM_MID, DEFAULT_WAVE_MID)
         colorField("Aigus", PREF_WAVEFORM_HIGH, DEFAULT_WAVE_HIGH)
 
+        fun choiceRow(label: String, options: Array<String>, selected: Int, onPick: (Int) -> Unit) {
+            content.addView(TextView(this).apply {
+                text = label
+                setTextColor(getColor(R.color.text_dim))
+                textSize = 13f
+                setPadding(0, pad / 3, 0, pad / 6)
+            })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val buttons = ArrayList<TextView>()
+            fun paint(active: Int) {
+                buttons.forEachIndexed { idx, btn ->
+                    if (idx == active) btn.tint(getColor(R.color.accent), getColor(R.color.on_accent))
+                    else btn.tint(getColor(R.color.panel_alt), getColor(R.color.text))
+                }
+            }
+            options.forEachIndexed { idx, title ->
+                val btn = TextView(this).apply {
+                    text = title
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setBackgroundResource(R.drawable.btn)
+                    setPadding(pad / 2, pad / 3, pad / 2, pad / 3)
+                    setOnClickListener {
+                        paint(idx)
+                        onPick(idx)
+                    }
+                }
+                val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = if (idx < options.lastIndex) pad / 3 else 0
+                }
+                buttons.add(btn)
+                row.addView(btn, lp)
+            }
+            paint(selected)
+            content.addView(row)
+        }
+
         section("Mixage")
-        check("Smart Fader (échange de basses avec le crossfader)", PREF_SMART_FADER, false) { engine.smartFader = it }
-        slider("Courbe des faders (0 doux, 1 linéaire, 2 net)", PREF_CHANNEL_CURVE, 0f, 0f, 2f) {
-            engine.channelCurve = it.roundToInt().coerceIn(0, 2)
-            preferences.edit().putInt(PREF_CHANNEL_CURVE, engine.channelCurve).apply()
+        check("Fader pitch façon Pioneer (− en haut / + en bas)", PREF_TEMPO_FADER_STANDARD, false) {
+            applyTempoFaderDirection(it)
         }
-        slider("Courbe du crossfader (0 fondu, 1 coupure nette, 2 linéaire)", PREF_CROSS_CURVE, 0f, 0f, 2f) {
-            engine.crossfaderCurve = it.roundToInt().coerceIn(0, 2)
-            preferences.edit().putInt(PREF_CROSS_CURVE, engine.crossfaderCurve).apply()
+        check("Smart Fader (échange de basses avec le crossfader)", PREF_SMART_FADER, false) {
+            engine.smartFader = it
         }
+        choiceRow(
+            "Courbe des faders",
+            arrayOf("Douce (v²)", "Linéaire", "Nette (v³)"),
+            engine.channelCurve
+        ) {
+            engine.channelCurve = it
+            preferences.edit().putInt(PREF_CHANNEL_CURVE, it).apply()
+        }
+        choiceRow(
+            "Courbe du crossfader",
+            arrayOf("Fondu", "Coupure nette", "Linéaire"),
+            engine.crossfaderCurve
+        ) {
+            engine.crossfaderCurve = it
+            preferences.edit().putInt(PREF_CROSS_CURVE, it).apply()
+        }
+
+        section("Contrôleur DDJ-FLX4 (diagnostic)")
+        val midiStatus = TextView(this).apply {
+            setTextColor(getColor(if (midiName != null) R.color.ok else R.color.text_dim))
+            textSize = 13f
+        }
+        val midiLast = TextView(this).apply {
+            setTextColor(getColor(R.color.text))
+            textSize = 12f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(0, pad / 6, 0, pad / 3)
+        }
+        fun refreshMidiDiag() {
+            midiStatus.text = midiName?.let { "Connecté: $it" } ?: "Aucun contrôleur connecté"
+            midiLast.text = "Dernier MIDI: $lastMidiEvent"
+        }
+        refreshMidiDiag()
+        content.addView(midiStatus)
+        content.addView(midiLast)
+        content.addView(TextView(this).apply {
+            text = "Raccourcis FLX4: TEMPO (haut = +vite par défaut), SHIFT+PLAY (stutter depuis CUE), " +
+                "SMART FADER (échange de basses), SHIFT+SAMPLER (pads Key Shift -4..+4), " +
+                "BEAT FX CH (1 / 2 / Master), double-tap sur % pitch pour réinitialiser."
+            setTextColor(getColor(R.color.text_dim))
+            textSize = 12f
+        })
 
         section("Audio")
         content.addView(TextView(this).apply {
@@ -1960,11 +2119,20 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         })
 
         val scroll = ScrollView(this).apply { addView(content) }
-        AlertDialog.Builder(this)
+        val diagTick = object : Runnable {
+            override fun run() {
+                refreshMidiDiag()
+                ui.postDelayed(this, 200L)
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Paramètres")
             .setView(scroll)
             .setPositiveButton("OK", null)
-            .show()
+            .create()
+        dialog.setOnShowListener { ui.post(diagTick) }
+        dialog.setOnDismissListener { ui.removeCallbacks(diagTick) }
+        dialog.show()
     }
 
     // ---------------------------------------------------------------------
@@ -2129,6 +2297,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         const val PREF_CHANNEL_CURVE = "channel_curve"
         const val PREF_CROSS_CURVE = "cross_curve"
         const val PREF_SMART_FADER = "smart_fader"
+        const val PREF_TEMPO_FADER_STANDARD = "tempo_fader_standard"
         const val PREF_FOLDER = "folder" // up to 0.4: the one music folder
         const val PREF_FOLDERS = "folders"
         const val PREF_FILES = "files"

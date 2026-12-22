@@ -208,7 +208,21 @@
                     <TextView
                         android:id="@+id/mixer_smart_cfx"
                         style="@style/Btn.Wrap"
-                        android:text="CFX" />
+                        android:minWidth="40dp"
+                        android:paddingStart="5dp"
+                        android:paddingEnd="5dp"
+                        android:text="CFX"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/mixer_smart_fader"
+                        style="@style/Btn.Wrap"
+                        android:minWidth="40dp"
+                        android:paddingStart="5dp"
+                        android:paddingEnd="5dp"
+                        android:contentDescription="Smart Fader bass swap"
+                        android:text="S.F"
+                        android:textSize="11sp" />
 
                     <io.github.timotheegrollier.flx4pocket.FaderView
                         android:id="@+id/mixer_crossfader"
@@ -220,7 +234,11 @@
                     <TextView
                         android:id="@+id/mixer_master_cue"
                         style="@style/Btn.Wrap"
-                        android:text="M.CUE" />
+                        android:minWidth="44dp"
+                        android:paddingStart="5dp"
+                        android:paddingEnd="5dp"
+                        android:text="M.CUE"
+                        android:textSize="11sp" />
                 </LinearLayout>
 
                 <!-- Beat FX -->

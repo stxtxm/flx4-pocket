@@ -52,6 +52,13 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
     var message: String? = null
     var messageIsError = false
 
+    /**
+     * False (default): tempo fader up raises pitch (+%), matching the fixed FLX4 direction.
+     * True: follows the Pioneer silkscreen (- at top, + at bottom).
+     */
+    var tempoFaderStandard = false
+    private var lastPitchTap = 0L
+
     private val overview: OverviewView
     private val tabs: List<TextView>
     private val pads: List<TextView>
@@ -149,9 +156,20 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
         volume.onChange = { deck.volume = it }
         pfl.setOnClickListener { deck.cueEnabled = !deck.cueEnabled }
 
-        // Like the hardware fader: up speeds the track up.
+        // Matches the active hardware tempo fader direction (by default: up speeds up).
         tempo.centered = true
-        tempo.onChange = { deck.setTempoNormalized((it - 0.5) * 2.0) }
+        tempo.onChange = {
+            val normalized = (it - 0.5) * 2.0
+            deck.setTempoNormalized(if (tempoFaderStandard) -normalized else normalized)
+        }
+        pitch.setOnClickListener {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastPitchTap < 350L) {
+                deck.setTempoNormalized(0.0)
+                deck.keyShift = 0
+            }
+            lastPitchTap = now
+        }
         range.setOnClickListener { deck.cycleTempoRange() }
         key.setOnClickListener { deck.keyLock = !deck.keyLock }
         key.setOnLongClickListener {
@@ -241,7 +259,8 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
         eqMid.show(deck.eqMid)
         eqLow.show(deck.eqLow)
         volume.show(deck.volume)
-        tempo.show((0.5 + deck.tempoPosition / 2.0).toFloat())
+        val shownTempo = if (tempoFaderStandard) -deck.tempoPosition else deck.tempoPosition
+        tempo.show((0.5 + shownTempo / 2.0).toFloat())
         vu.setLevel(level)
     }
 
@@ -331,10 +350,19 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
                     pad.show(JUMP_LABELS[i])
                     style(pad, false)
                 }
-                else -> {
+                Deck.PAD_KEY_SHIFT -> {
+                    val semi = Deck.KEY_SHIFT_SEMITONES[i]
+                    pad.show(if (semi > 0) "+$semi" else "$semi")
+                    if (deck.keyShift == semi) pad.tint(fxColor, onAccent) else pad.tint(panelAlt, textColor)
+                }
+                Deck.PAD_FX1, Deck.PAD_FX2 -> {
                     val slots = if (mode == Deck.PAD_FX1) Deck.PAD_FX1_SLOTS else Deck.PAD_FX2_SLOTS
                     pad.show(slots[i].label.replace(' ', '\n'))
                     if (deck.heldFxPad == i) pad.tint(fxColor, onAccent) else pad.tint(panelAlt, textColor)
+                }
+                else -> {
+                    pad.show("")
+                    pad.tint(panelAlt, textDim)
                 }
             }
         }

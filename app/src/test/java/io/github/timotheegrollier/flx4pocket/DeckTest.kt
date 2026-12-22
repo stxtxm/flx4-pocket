@@ -408,13 +408,40 @@ class DeckTest {
         other.cycleTempoRange() // ±16 %
         other.setTempoNormalized(0.5)
         other.keyLock = true
+        other.keyShift = 3
         other.seekTo(12.3)
         other.togglePlay()
         deck.playAlong(other)
         assertEquals(other.tempoRate, deck.tempoRate, 1e-9)
+        assertEquals(3, deck.keyShift)
         assertEquals(12.3, deck.positionSec, 1e-9)
         assertTrue(deck.playing)
         assertTrue(deck.keyLock)
+    }
+
+    @Test
+    fun `playFromCue jumps to cue point and plays`() {
+        deck.seekTo(5.0)
+        deck.cueDown()
+        deck.cueUp()
+        deck.seekTo(12.0)
+        deck.playFromCue()
+        assertTrue(deck.playing)
+        assertEquals(5.0, deck.positionSec, 1e-9)
+    }
+
+    @Test
+    fun `KEY SHIFT pads shift semitones and toggle back to zero`() {
+        deck.padDown(Deck.PAD_KEY_SHIFT, 0) // -4
+        assertEquals(-4, deck.keyShift)
+        deck.padDown(Deck.PAD_KEY_SHIFT, 7) // +4
+        assertEquals(4, deck.keyShift)
+        deck.padDown(Deck.PAD_KEY_SHIFT, 7) // same pad resets
+        assertEquals(0, deck.keyShift)
+        deck.padDown(Deck.PAD_KEY_SHIFT, 4) // +1
+        assertEquals(1, deck.keyShift)
+        deck.padDown(Deck.PAD_KEY_SHIFT, 4, shift = true) // SHIFT resets
+        assertEquals(0, deck.keyShift)
     }
 
     @Test
@@ -912,6 +939,39 @@ class DeckTest {
         deck.tapGrid(126.0)
         deck.setGrid(120.0, 0.25, 3.0, fromAnalysis = true)
         assertEquals(126.0, deck.grid.bpm, 1e-9)
+    }
+
+    @Test
+    fun `PLAY on a synced deck snaps off silent lead-in so Kick 1 hits on the master beat`() {
+        val master = master(120.0, anchor = 0.0)
+        master.togglePlay()
+        play(0.45, target = master) // phase 0.90 (50 ms before next beat)
+
+        deck.setGrid(120.0, 0.25, 2.0) // 250 ms lead-in before Kick 1
+        assertTrue(deck.engageSync(master))
+        deck.seekTo(0.0) // e.g. user pressed TO_START or CUE back to 0.0 before pressing PLAY
+        deck.togglePlay()
+
+        assertEquals("snapped to Kick 1 before waiting for master", 0.25, deck.positionSec, 1e-9)
+        together(0.08, master)
+        assertTrue("launched after master beat", deck.positionSec > 0.26)
+        assertEquals("Kick 1 landed exact on master beat", 0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
+    }
+
+    @Test
+    fun `late background analysis with wildly different BPM disengages sync without jumping tempo`() {
+        val master = master(126.0, anchor = 0.0)
+        master.togglePlay()
+        deck.togglePlay()
+        assertTrue(deck.engageSync(master))
+        together(0.1, master)
+        val playingBpm = deck.effectiveBpm()
+        assertEquals(126.0, playingBpm, 0.01)
+
+        // Analysis corrected tempo drastically (120 -> 150 BPM): release sync at playing speed.
+        deck.setGrid(150.0, 0.05, 2.0, fromAnalysis = true)
+        assertFalse("sync disarmed instead of jumping BPM", deck.syncEnabled)
+        assertEquals("playing speed kept intact", playingBpm / 120.0, deck.tempoRate, 1e-3)
     }
 
     @Test

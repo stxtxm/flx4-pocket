@@ -302,6 +302,7 @@ class Deck(val index: Int) {
         padFx.enabled = false
         gridTapped = false
         gridPhaseChecked = Double.NaN
+        gridPhaseCheckedSize = -1
         syncLaunchPending = false
         syncLaunchWaiting = false
         syncPrevWaitBeats = Double.MAX_VALUE
@@ -340,6 +341,26 @@ class Deck(val index: Int) {
             return
         }
         if (durationSec > 0 && positionSec >= durationSec - 0.05) seekToInternal(0.0)
+        // When launching a paused synced deck with Quantize (and no manual jog offset),
+        // snap off any silent lead-in so Kick 1 lands sample-accurately on the master's beat.
+        if (syncEnabled && quantize && grid.valid && syncPhaseOffset == 0.0) {
+            if (abs(BeatGrid.phaseError(phase(), 0.0)) > 0.02) {
+                seekToInternal(snap(positionSec), 0)
+            }
+        }
+        syncLaunchPending = syncEnabled
+        syncLaunchWaiting = false
+        syncPrevWaitBeats = Double.MAX_VALUE
+        playing = true
+    }
+
+    /** SHIFT + PLAY/PAUSE (stutter): jumps to the cue point and plays immediately. */
+    @Synchronized
+    fun playFromCue() {
+        if (source == null) return
+        manualOps++
+        cuePreview = false
+        seekToInternal(cuePointSec)
         syncLaunchPending = syncEnabled
         syncLaunchWaiting = false
         syncPrevWaitBeats = Double.MAX_VALUE
@@ -539,14 +560,33 @@ class Deck(val index: Int) {
         this.key = key
     }
 
-    /** Anchor the grid-phase check was run for, so one grid is only checked once. */
+    /** Anchor and waveform length the grid-phase check was last run for. */
     private var gridPhaseChecked = Double.NaN
+    private var gridPhaseCheckedSize = -1
 
     @Synchronized
     fun setGrid(bpm: Double, anchorSec: Double, confidence: Double, fromAnalysis: Boolean = false) {
         if (fromAnalysis && gridTapped) return
-        grid = BeatGrid(bpm = bpm.coerceIn(0.0, 300.0), anchorSec = anchorSec)
+        val clampedBpm = bpm.coerceIn(0.0, 300.0)
+        val previous = grid
+        if (fromAnalysis && syncEnabled && previous.valid && clampedBpm > 0.0) {
+            val ratio = clampedBpm / previous.bpm
+            val sameTempo = abs(ratio - 1.0) < 0.06 || abs(ratio * 0.5 - 1.0) < 0.06 || abs(ratio * 2.0 - 1.0) < 0.06
+            if (!sameTempo) {
+                // Late background analysis disagreed with the tempo: keep the playing speed free
+                // rather than jumping BPM mid-set.
+                releaseSync()
+            }
+            grid = BeatGrid(bpm = clampedBpm, anchorSec = anchorSec)
+            gridConfidence = confidence
+            gridPhaseChecked = Double.NaN
+            gridPhaseCheckedSize = -1
+            return
+        }
+        grid = BeatGrid(bpm = clampedBpm, anchorSec = anchorSec)
         gridConfidence = confidence
+        gridPhaseChecked = Double.NaN
+        gridPhaseCheckedSize = -1
         syncPhaseOffset = 0.0
         jogAdjustingSync = false
     }
@@ -557,23 +597,30 @@ class Deck(val index: Int) {
         if (loopInSec >= 0.0) loopInSec += delta
         if (loopOutSec >= 0.0) loopOutSec += delta
         gridPhaseChecked = grid.anchorSec
+        gridPhaseCheckedSize = waveform?.size ?: -1
     }
 
     /**
      * Checks evenly across the whole loaded waveform whether the grid landed half a beat off:
      * scanning all sections avoids being fooled by a 30 s kickless intro or a sustained
-     * offbeat bassline. Never runs after a manual TAP.
+     * offbeat bassline. Waits until the waveform is complete (or >= 45 s decoded) and never
+     * runs after a manual TAP.
      */
     @Synchronized
     fun alignGridToKick() {
         val g = grid
-        if (!g.valid || g.anchorSec == gridPhaseChecked) return
+        if (gridTapped || !g.valid) return
         val w = waveform ?: return
+        if (g.anchorSec == gridPhaseChecked && (w.complete || w.size - gridPhaseCheckedSize < (30.0 * w.pointsPerSecond).toInt())) {
+            return
+        }
         val beat = g.secondsPerBeat()
         val seconds = w.size / w.pointsPerSecond
         val totalBeats = (seconds / beat).toInt()
         if (w.size < 2 || totalBeats < 8) return
+        if (!w.complete && seconds < 45.0) return
         gridPhaseChecked = g.anchorSec
+        gridPhaseCheckedSize = w.size
 
         val radius = min(0.035, beat * 0.07)
         val lookback = max(1, (0.020 * w.pointsPerSecond).toInt())
@@ -610,7 +657,7 @@ class Deck(val index: Int) {
             }
             k += step
         }
-        if (count >= 8 && offBeat > onBeat * 1.35 && offBeat > count * 18.0) moveGrid(beat * 0.5)
+        if (count >= 8 && offBeat > onBeat * 1.50 && offBeat > count * 20.0) moveGrid(beat * 0.5)
     }
 
     /**
@@ -724,8 +771,19 @@ class Deck(val index: Int) {
      * is jumped, as on rekordbox. A jog or a scratch is followed while it is held, and the deck
      * is back on the beat once it is released.
      */
-    @Synchronized
     fun engageSync(master: Deck): Boolean {
+        if (master === this) return false
+        // Canonical lock order prevents AB-BA deadlock when both decks press SYNC at once.
+        val first = if (index <= master.index) this else master
+        val second = if (index <= master.index) master else this
+        synchronized(first) {
+            synchronized(second) {
+                return engageSyncLocked(master)
+            }
+        }
+    }
+
+    private fun engageSyncLocked(master: Deck): Boolean {
         if (!grid.valid || !master.grid.valid || source == null) return false
         // Both decks must be on their kick, not on a hat the analyser caught: otherwise the
         // phase lock would faithfully put the follower in the master's countertime.
@@ -762,9 +820,9 @@ class Deck(val index: Int) {
                 alignToMasterPhase(master, SYNC_FADE)
             }
             !master.playing -> {
-                // Both stopped: align paused cue once to master's parked beat (no fade tail while silent).
+                // Both stopped: park cleanly on this deck's own beat/kick instead of shifting
+                // onto a stopped master's silent lead-in; syncLaunchPending aligns Kick 1 on PLAY.
                 if (quantize) seekToInternal(snap(positionSec), 0)
-                alignToMasterPhase(master, 0)
             }
             else -> {
                 // Follower paused while master plays: snap cue cleanly onto own beat ready for quantized launch.
@@ -968,9 +1026,12 @@ class Deck(val index: Int) {
     /** Instant doubles: plays along with [other], which has the same track, at its speed and position. */
     @Synchronized
     fun playAlong(other: Deck) {
+        val targetRate = other.tempoRate * other.syncFactor
         keyLock = other.keyLock
-        tempoRange = other.tempoRange
-        setTempoNormalized((other.tempoRate * other.syncFactor - 1.0) / tempoRange)
+        keyShift = other.keyShift
+        tempoRange = TEMPO_RANGES.firstOrNull { it >= other.tempoRange - 1e-9 && it >= abs(targetRate - 1.0) }
+            ?: TEMPO_RANGES.last()
+        setTempoNormalized((targetRate - 1.0) / tempoRange)
         seekToInternal(other.positionSec)
         playing = other.playing
     }
@@ -1073,6 +1134,10 @@ class Deck(val index: Int) {
             }
             PAD_BEAT_LOOP -> toggleBeatLoop(LOOP_BEATS[pad])
             PAD_BEAT_JUMP -> beatJump(JUMP_BEATS[pad])
+            PAD_KEY_SHIFT -> {
+                val target = KEY_SHIFT_SEMITONES[pad]
+                keyShift = if (shift || keyShift == target) 0 else target
+            }
             PAD_FX1, PAD_FX2 -> {
                 releaseFxPad()
                 val fx = (if (mode == PAD_FX1) PAD_FX1_SLOTS else PAD_FX2_SLOTS)[pad]
@@ -1560,6 +1625,7 @@ class Deck(val index: Int) {
         val TEMPO_RANGES = doubleArrayOf(0.06, 0.10, 0.16, 0.50)
         val LOOP_BEATS = doubleArrayOf(0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
         val JUMP_BEATS = doubleArrayOf(-1.0, 1.0, -2.0, 2.0, -4.0, 4.0, -8.0, 8.0)
+        val KEY_SHIFT_SEMITONES = intArrayOf(-4, -3, -2, -1, 1, 2, 3, 4)
 
         val PAD_FX1_SLOTS = arrayOf(
             PadFx("ECHO 1/4", FxType.ECHO, 0.25),

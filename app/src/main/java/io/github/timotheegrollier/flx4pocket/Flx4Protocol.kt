@@ -1,17 +1,61 @@
 package io.github.timotheegrollier.flx4pocket
 
+import kotlin.math.abs
+
 /** Buttons of the DDJ-FLX4. Global ones are reported with deck `-1`. */
 enum class Flx4Button {
-    PLAY, CUE, TO_START, SHIFT, SYNC, MASTER, TEMPO_RANGE,
+    PLAY, PLAY_STUTTER, CUE, TO_START, SHIFT, SYNC, MASTER, TEMPO_RANGE,
     LOOP_IN, LOOP_OUT, FOUR_BEAT_EXIT, ACTIVE_LOOP, CUE_LOOP_CALL_PREV, CUE_LOOP_CALL_NEXT,
     MEMORY_DELETE, MEMORY_SAVE, PFL, TAP, JOG_TOUCH, LOAD, SHIFT_LOAD,
 
     /** Beat FX channel selector: `deck` is the channel, `down` its state. */
     FX_CHANNEL,
 
+    /** Beat FX channel selector set to MASTER (note 0x14). */
+    FX_MASTER,
+
     // Global.
     BROWSE_PRESS, BROWSE_SHIFT_PRESS, SMART_CFX, SMART_FADER, MASTER_CUE,
     FX_SELECT, FX_SELECT_PREV, FX_BEAT_LEFT, FX_BEAT_RIGHT, FX_ON, FX_CLEAR
+}
+
+/**
+ * Maps the DDJ-FLX4's 14-bit tempo fader (0..1 normalised MIDI value, where 0 is the
+ * physical top / "-" end and 1 is the physical bottom / "+" end) to deck tempo (-1..1).
+ *
+ * By default ([standardPioneer] = false), moving the fader up raises the pitch (+1) and
+ * pulling it down lowers it (-1), matching the on-screen fader. When [standardPioneer]
+ * is true, it follows the hardware's silkscreen markings (- at the top, + at the bottom).
+ */
+object TempoFader {
+    private const val CENTER_CODE = 8192
+    private const val CENTER_DEADBAND = 12
+
+    fun toNormalized(value: Float, standardPioneer: Boolean = false): Double {
+        val code = Math.round(value.coerceIn(0f, 1f).toDouble() * 16383.0).toInt().coerceIn(0, 16383)
+        if (abs(code - CENTER_CODE) <= CENTER_DEADBAND) return 0.0
+        val raw = if (code >= CENTER_CODE) {
+            (code - CENTER_CODE) / 8191.0
+        } else {
+            (code - CENTER_CODE) / 8192.0
+        }
+        return if (standardPioneer) raw else -raw
+    }
+
+    /**
+     * Direction the physical fader must move to reach [current] for soft takeover:
+     * -1 = move up (▲), +1 = move down (▼), 0 = in control or unknown.
+     */
+    fun takeoverDirection(
+        hardware: Double,
+        current: Double,
+        threshold: Double,
+        standardPioneer: Boolean = false
+    ): Int {
+        if (hardware.isNaN() || abs(hardware - current) < threshold) return 0
+        val moveUp = if (standardPioneer) hardware > current else hardware < current
+        return if (moveUp) -1 else 1
+    }
 }
 
 /** Absolute controls, delivered as 0..1. Global ones use deck `-1`. */
@@ -34,6 +78,8 @@ interface Flx4Listener {
     fun onPadMode(deck: Int, mode: Int) {}
     fun onPad(deck: Int, mode: Int, pad: Int, shift: Boolean, down: Boolean) {}
     fun onBrowse(delta: Int, shift: Boolean) {}
+    /** Called for recognised-channel MIDI messages that the decoder does not map. */
+    fun onUnmappedMessage(status: Int, data1: Int, data2: Int) {}
 }
 
 /**
@@ -47,6 +93,10 @@ class Flx4Decoder(private val listener: Flx4Listener) {
     // 14-bit controller halves, keyed by channel and MSB controller number.
     private val msb = IntArray(16 * 32) { -1 }
     private val lsb = IntArray(16 * 32)
+    private val pendingMsb = IntArray(16 * 32) { -1 }
+    private val seenLsb = BooleanArray(16 * 32)
+    private val pendingDeck = IntArray(16 * 32) { -1 }
+    private val pendingKnob = arrayOfNulls<Flx4Knob>(16 * 32)
 
     // Last position reported per absolute control. The FLX4 answers the
     // keep-alive query with every position; only changes may move the mixer,
@@ -61,10 +111,44 @@ class Flx4Decoder(private val listener: Flx4Listener) {
     fun reset() {
         msb.fill(-1)
         lsb.fill(0)
+        pendingMsb.fill(-1)
+        seenLsb.fill(false)
+        pendingDeck.fill(-1)
+        pendingKnob.fill(null)
         reported.fill(-1)
         status = 0
         data1 = -1
         inSysex = false
+    }
+
+    /** True when an MSB is waiting for its matching LSB. */
+    fun hasPending(): Boolean {
+        for (v in pendingMsb) if (v >= 0) return true
+        return false
+    }
+
+    /**
+     * Emits any MSB still waiting for an LSB (fallback when a USB packet drops the LSB).
+     * Under normal operation every 14-bit pair sends MSB followed immediately by LSB.
+     */
+    fun flushPending() {
+        for (key in pendingMsb.indices) {
+            val value = pendingMsb[key]
+            if (value < 0) continue
+            val knob = pendingKnob[key]
+            val deck = pendingDeck[key]
+            pendingMsb[key] = -1
+            pendingKnob[key] = null
+            pendingDeck[key] = -1
+            msb[key] = value
+            if (knob != null) {
+                val position = (value shl 7) or lsb[key]
+                if (reported[key] != position) {
+                    reported[key] = position
+                    listener.onKnob(deck, knob, position / 16383f)
+                }
+            }
+        }
     }
 
     private fun changed(channel: Int, control: Int, value: Int): Boolean {
@@ -121,14 +205,19 @@ class Flx4Decoder(private val listener: Flx4Listener) {
                 MidiMap.NOTE_LOAD_B -> listener.onButton(1, Flx4Button.LOAD, down)
                 MidiMap.NOTE_SHIFT_LOAD_A -> listener.onButton(0, Flx4Button.SHIFT_LOAD, down)
                 MidiMap.NOTE_SHIFT_LOAD_B -> listener.onButton(1, Flx4Button.SHIFT_LOAD, down)
+                else -> listener.onUnmappedMessage(0x90 or channel, note, if (down) 0x7F else 0x00)
             }
             MidiMap.CH_FX, MidiMap.CH_FX_2 -> when (note) {
-                // The channel selector is a switch: report position changes only.
-                MidiMap.NOTE_FX_CH1 -> if (changed(channel, note, if (down) 1 else 0)) {
+                // The channel selector is a switch: report position changes only,
+                // deduplicated across CH_FX and CH_FX_2.
+                MidiMap.NOTE_FX_CH1 -> if (changed(MidiMap.CH_FX, note, if (down) 1 else 0)) {
                     listener.onButton(0, Flx4Button.FX_CHANNEL, down)
                 }
-                MidiMap.NOTE_FX_CH2 -> if (changed(channel, note, if (down) 1 else 0)) {
+                MidiMap.NOTE_FX_CH2 -> if (changed(MidiMap.CH_FX, note, if (down) 1 else 0)) {
                     listener.onButton(1, Flx4Button.FX_CHANNEL, down)
+                }
+                MidiMap.NOTE_FX_MASTER -> if (changed(MidiMap.CH_FX, note, if (down) 1 else 0)) {
+                    listener.onButton(-1, Flx4Button.FX_MASTER, down)
                 }
                 MidiMap.NOTE_FX_ON -> listener.onButton(-1, Flx4Button.FX_ON, down)
                 MidiMap.NOTE_FX_CLEAR -> listener.onButton(-1, Flx4Button.FX_CLEAR, down)
@@ -137,6 +226,7 @@ class Flx4Decoder(private val listener: Flx4Listener) {
                 MidiMap.NOTE_FX_SELECT -> listener.onButton(-1, Flx4Button.FX_SELECT, down)
                 MidiMap.NOTE_FX_SELECT_SHIFT ->
                     listener.onButton(-1, Flx4Button.FX_SELECT_PREV, down)
+                else -> listener.onUnmappedMessage(0x90 or channel, note, if (down) 0x7F else 0x00)
             }
             MidiMap.CH_PAD_A -> pad(0, note, false, down)
             MidiMap.CH_PAD_SHIFT_A -> pad(0, note, true, down)
@@ -148,6 +238,7 @@ class Flx4Decoder(private val listener: Flx4Listener) {
     private fun deckNote(deck: Int, note: Int, down: Boolean) {
         val button = when (note) {
             MidiMap.NOTE_PLAY -> Flx4Button.PLAY
+            MidiMap.NOTE_PLAY_STUTTER -> Flx4Button.PLAY_STUTTER
             MidiMap.NOTE_CUE -> Flx4Button.CUE
             MidiMap.NOTE_TO_START -> Flx4Button.TO_START
             MidiMap.NOTE_SHIFT -> Flx4Button.SHIFT
@@ -175,7 +266,10 @@ class Flx4Decoder(private val listener: Flx4Listener) {
                     MidiMap.NOTE_PAD_FX2_MODE -> Deck.PAD_FX2
                     MidiMap.NOTE_BEAT_LOOP_MODE -> Deck.PAD_BEAT_LOOP
                     MidiMap.NOTE_KEY_SHIFT_MODE -> Deck.PAD_KEY_SHIFT
-                    else -> return
+                    else -> {
+                        listener.onUnmappedMessage(0x90 or deck, note, if (down) 0x7F else 0x00)
+                        return
+                    }
                 }
                 if (down) listener.onPadMode(deck, mode)
                 return
@@ -204,9 +298,12 @@ class Flx4Decoder(private val listener: Flx4Listener) {
                         MidiMap.CC_EQ_MID -> Flx4Knob.EQ_MID
                         MidiMap.CC_EQ_LOW -> Flx4Knob.EQ_LOW
                         MidiMap.CC_VOLUME -> Flx4Knob.VOLUME
-                        else -> return
+                        else -> {
+                            listener.onUnmappedMessage(0xB0 or channel, cc, value)
+                            return
+                        }
                     }
-                    knob14(channel, cc, value)?.let { listener.onKnob(channel, knob, it) }
+                    knob14(channel, cc, value, channel, knob)?.let { listener.onKnob(channel, knob, it) }
                 }
             }
 
@@ -225,15 +322,22 @@ class Flx4Decoder(private val listener: Flx4Listener) {
                         MidiMap.CC_FILTER_A -> 0 to Flx4Knob.FILTER
                         MidiMap.CC_FILTER_B -> 1 to Flx4Knob.FILTER
                         MidiMap.CC_CROSSFADER -> -1 to Flx4Knob.CROSSFADER
-                        else -> return
+                        else -> {
+                            listener.onUnmappedMessage(0xB0 or channel, cc, value)
+                            return
+                        }
                     }
-                    knob14(channel, cc, value)?.let { listener.onKnob(deck, knob, it) }
+                    knob14(channel, cc, value, deck, knob)?.let { listener.onKnob(deck, knob, it) }
                 }
             }
 
             MidiMap.CH_FX, MidiMap.CH_FX_2 ->
-                if (cc == MidiMap.CC_FX_DEPTH && changed(channel, cc, value)) {
-                    listener.onKnob(-1, Flx4Knob.FX_DEPTH, value / 127f)
+                if (cc == MidiMap.CC_FX_DEPTH || cc == MidiMap.CC_FX_DEPTH + MidiMap.LSB_OFFSET) {
+                    knob14(MidiMap.CH_FX, cc, value, -1, Flx4Knob.FX_DEPTH)?.let {
+                        listener.onKnob(-1, Flx4Knob.FX_DEPTH, it)
+                    }
+                } else {
+                    listener.onUnmappedMessage(0xB0 or channel, cc, value)
                 }
         }
     }
@@ -247,15 +351,40 @@ class Flx4Decoder(private val listener: Flx4Listener) {
     private fun relative(value: Int): Int = if (value >= 64) value - 128 else value
 
     /**
-     * Combines MSB (cc 0..31) and LSB (cc + 0x20) into 0..1. Returns null until
-     * the MSB has been seen, so a stray LSB cannot make a control jump, and
-     * when the position has not changed.
+     * Combines MSB (cc 0..31) and LSB (cc + 0x20) into 0..1.
+     *
+     * Returns null until the first MSB has been seen (so a stray LSB cannot make a
+     * control jump) and when the position has not changed. Once a control has both
+     * an established MSB and sent an LSB, subsequent MSBs are held in [pendingMsb]
+     * until their paired LSB arrives, preventing ±128-step spikes when crossing a
+     * multiple of 128 (such as the tempo fader's center detent at 8192).
      */
-    private fun knob14(channel: Int, cc: Int, value: Int): Float? {
+    private fun knob14(channel: Int, cc: Int, value: Int, deck: Int, knob: Flx4Knob): Float? {
         if (cc >= 0x40) return null
         val key = channel * 32 + (cc and 0x1F)
-        if (cc >= MidiMap.LSB_OFFSET) lsb[key] = value else msb[key] = value
-        if (msb[key] < 0) return null
+        if (cc >= MidiMap.LSB_OFFSET) {
+            seenLsb[key] = true
+            lsb[key] = value
+            val waiting = pendingMsb[key]
+            if (waiting >= 0) {
+                msb[key] = waiting
+                pendingMsb[key] = -1
+                pendingKnob[key] = null
+                pendingDeck[key] = -1
+            }
+            if (msb[key] < 0) return null
+        } else {
+            if (seenLsb[key] && msb[key] >= 0) {
+                pendingMsb[key] = value
+                pendingDeck[key] = deck
+                pendingKnob[key] = knob
+                return null
+            }
+            msb[key] = value
+            pendingMsb[key] = -1
+            pendingKnob[key] = null
+            pendingDeck[key] = -1
+        }
         val position = (msb[key] shl 7) or lsb[key]
         return if (changed(channel, cc, position)) position / 16383f else null
     }
