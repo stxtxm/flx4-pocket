@@ -190,6 +190,37 @@ class MainActivityTest {
     }
 
     @Test
+    fun `touching the sync master never drags the synced deck`() {
+        val activity = launch().get()
+        val engine = activity.engine
+        val a = engine.decks[0]
+        val b = engine.decks[1]
+        loadDemoTrack(a, "A", "", bpm = 124.0, at = 10.0)
+        loadDemoTrack(b, "B", "", bpm = 126.0, at = 10.0)
+        a.togglePlay()
+        b.togglePlay()
+        eventually("both decks run") { a.speed > 0.0 && b.speed > 0.0 }
+        activity.onSync(1) // B follows A
+        assertTrue(b.syncEnabled)
+        assertEquals(0, engine.masterDeckIndex)
+        eventually("B plays at A's tempo") { kotlin.math.abs(b.effectiveBpm() - 124.0) < 0.05 }
+        val playing = b.effectiveBpm()
+
+        a.bend(20) // the DJ pushes deck A: the deck B that keeps playing takes the reference
+        eventually("the untouched deck becomes the master") { engine.masterDeckIndex == 1 }
+        assertFalse("B plays free", b.syncEnabled)
+        assertTrue("the touched deck follows it", a.syncEnabled)
+        assertEquals("B kept the tempo it was playing", playing, b.effectiveBpm(), 0.01)
+        assertEquals("A plays at B's tempo now", playing, a.effectiveBpm(), 0.01)
+
+        b.bend(20) // and the other way round: touching B hands the reference back to A
+        eventually("the reference passes back") { engine.masterDeckIndex == 0 }
+        assertFalse("A plays free", a.syncEnabled)
+        assertTrue("B follows it", b.syncEnabled)
+        assertEquals(playing, a.effectiveBpm(), 0.01)
+    }
+
+    @Test
     fun `a channel meter reads before the fader and the crossfader, as on the FLX4`() {
         val activity = launch().get()
         val engine = activity.engine
@@ -493,14 +524,20 @@ class MainActivityTest {
         val deck = activity.engine.decks[0]
         val pitch = activity.findViewById<View>(R.id.deck_a).findViewById<TextView>(R.id.deck_pitch)
         activity.onMidiStatus("DDJ-FLX4 MIDI 1") // a fresh connection
-        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f) // its first report: the fader sits at +6 %
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.2f) // its first report: the fader sits low, at -6 %
         refresh(activity)
-        assertEquals("the deck starts at the speed the hardware shows", 1.06, deck.tempoRate, 1e-5)
-        assertEquals("+6.0%", pitch.text.toString())
+        assertEquals("the deck starts at the speed the hardware shows", 0.94, deck.tempoRate, 1e-5)
+        assertEquals("-6.0%", pitch.text.toString())
 
         deck.setTempoNormalized(0.0) // a touch-screen change moves the deck away from the fader
         activity.onKnob(0, Flx4Knob.TEMPO, 0.5f) // the fader reaches 0 %: from here it drives the tempo
         activity.onKnob(0, Flx4Knob.TEMPO, 0.4f)
+        refresh(activity)
+        assertEquals(0.98, deck.tempoRate, 1e-3)
+        assertEquals("-2.0%", pitch.text.toString())
+
+        deck.setTempoNormalized(0.0)
+        activity.onKnob(0, Flx4Knob.TEMPO, 0.6f) // raised above the centre: faster
         refresh(activity)
         assertEquals(1.02, deck.tempoRate, 1e-3)
         assertEquals("+2.0%", pitch.text.toString())
@@ -532,7 +569,7 @@ class MainActivityTest {
         assertEquals(0.7f, engine.decks[0].trim, 1e-6f)
         assertEquals(0.2f, engine.decks[0].eqHigh, 1e-6f)
         assertEquals(0.9f, engine.decks[0].filter, 1e-6f)
-        assertEquals("the tempo fader too", 1.06, engine.decks[0].tempoRate, 1e-5)
+        assertEquals("the tempo fader too", 0.94, engine.decks[0].tempoRate, 1e-5)
         assertEquals(0.4f, engine.decks[1].volume, 1e-6f)
         assertEquals(0.1f, engine.decks[1].filter, 1e-6f)
 
@@ -618,6 +655,15 @@ class MainActivityTest {
         drag(MotionEvent.ACTION_UP, 110f)
         screenshot(activity, "resize.png")
         assertEquals(before + 100f, waves.height.toFloat(), 3f)
+    }
+
+    @Test
+    fun `the Bluetooth offset is restored at launch`() {
+        RuntimeEnvironment.getApplication().getSharedPreferences("flx4-preferences", 0)
+            .edit().putInt("bt_offset_ms", 250).commit()
+        val engine = launch().get().engine
+        assertEquals(250, engine.bluetoothOffsetMs)
+        assertEquals("not on a Bluetooth output here, so the delay stays as measured", 0, engine.heardLatencyMs)
     }
 
     @Test

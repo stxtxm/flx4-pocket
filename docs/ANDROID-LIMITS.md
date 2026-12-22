@@ -135,16 +135,26 @@ different key under the same application id.
   Android 8.0 (API 26) or if AAudio fails to open. An exclusive DIRECT AAudio
   stream on the Pixel 9a's built-in speaker could open but emit no sound, so
   it is no longer attempted there.
-- **Bluetooth.** Classic Bluetooth audio (A2DP) adds 150 to 300 ms that no app
-  can remove: it is the codec, the radio and the headset's own buffer. From
-  0.8.4, `PROFILE_BLUETOOTH` probes unspecified/44.1/48 kHz AAudio with
-  `USAGE_GAME`, 1-burst initial sizing, and early buffer trimming so Android 13+
-  low-latency A2DP / LE Audio headsets get their lowest available link delay
-  (~30 to 60 ms). The status line shows the live measured result. Even then it
-  is not usable for scratching or jog cueing; to mix, listen on the FLX4.
+- **Bluetooth.** Classic Bluetooth audio (A2DP) adds 150 to 400 ms that no app
+  can remove: it is the codec, the radio, the speaker's own buffer (and any
+  sound processing in the speaker). From 0.8.6, `PROFILE_BLUETOOTH` opens a
+  single AAudio stream on the link at its own rate (unspecified rate, no
+  resampling), with `USAGE_GAME`, a 1-burst start, the smallest buffer the
+  Bluetooth HAL accepts and a tight growth ceiling, so Android 13+ low-latency
+  A2DP / LE Audio outputs get the lowest delay they offer (~30 to 60 ms on the
+  Android side) and the app never adds resampling or a second stream in the
+  path. The codec (SBC, AAC, LDAC...) and the speaker still set the rest; on a
+  Sony speaker, prefer AAC or LDAC in the sound settings if offered. The status
+  line shows the live measured result from Android to the HAL, which does not
+  include the codec, the radio and the speaker. Even then Bluetooth is not
+  usable for scratching or jog cueing; to mix, listen on the FLX4. From 0.9.0,
+  the **Bluetooth offset** slider in AUDIO (0-600 ms) adds the speaker's delay
+  to the waveforms and to TAP; it is only counted while the output is
+  Bluetooth.
 - The waveforms are drawn that reported delay behind the mixer, and on
   Android 13+ ahead by the time a frame takes to reach the screen, so the beat
-  under the playhead is the beat being heard when it is seen.
+  under the playhead is the beat being heard when it is seen. On Bluetooth the
+  drawn delay is the measured one plus the Bluetooth offset.
 - **Sound.** A track at 0 % on an output at its own rate, read from its
   start, is played sample for sample. Between two samples (another speed, an
   output at another rate, and after a jump, a loop or a sync correction) it

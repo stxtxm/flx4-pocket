@@ -223,6 +223,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
         engine = AudioEngine(this)
         engine.splitCue = preferences.getBoolean(PREF_SPLIT, false)
+        engine.bluetoothOffsetMs = preferences.getInt(PREF_BT_OFFSET_MS, 0).coerceIn(0, BT_OFFSET_MAX_MS)
         library = Library(this)
         cache = AnalysisCache(this)
         work = Executors.newFixedThreadPool(4)
@@ -716,7 +717,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         if (fx.enabled) fxOn.tint(fxColor, dark) else fxOn.tint(idle, text)
         if (engine.decks[0].smartCfx) smartCfx.tint(fxColor, dark) else smartCfx.tint(idle, text)
         if (engine.masterCue) masterCue.tint(fxColor, dark) else masterCue.tint(idle, text)
-        waves.forEach { it.latency = engine.latencyMs / 1000.0 }
+        waves.forEach { it.latency = engine.heardLatencyMs / 1000.0 }
         val tape = engine.recorder
         recButton.show(if (tape == null) "REC" else "● " + minutes(tape.frames / tape.sampleRate))
         if (tape == null) recButton.tint(idle, text) else recButton.tint(getColor(R.color.danger), text)
@@ -742,7 +743,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         }
         // The rate and "fast" (Android's low-latency path) say what the measured delay is made of.
         val path = "${(engine.sampleRate / 1000.0).toString().removeSuffix(".0")} kHz${if (engine.lowLatency) " fast" else ""}"
-        val latency = (if (engine.latencyMs > 0) "  ·  ${engine.latencyMs} ms" else "") +
+        val latency = (if (engine.heardLatencyMs > 0) "  ·  ${engine.heardLatencyMs} ms" else "") +
             if (engine.dropouts > 0) "  ·  ${engine.dropouts} dropouts" else ""
         statusLabel.show("${midiName ?: getString(R.string.status_no_controller)}  ·  $output ($layout)  ·  $path$latency")
         statusLabel.setTextColor(getColor(if (midiName != null) R.color.ok else R.color.text_dim))
@@ -850,7 +851,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         var bpm = 60_000.0 * (times.size - 1) / (times.last() - times.first())
         while (bpm < 70.0) bpm *= 2.0
         while (bpm > 180.0) bpm /= 2.0
-        engine.decks[deck].tapGrid(bpm, engine.latencyMs / 1000.0)
+        engine.decks[deck].tapGrid(bpm, engine.heardLatencyMs / 1000.0)
     }
 
     override fun onCuesChanged(deck: Int) {
@@ -1001,8 +1002,8 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     override fun onKnob(deck: Int, knob: Flx4Knob, value: Float) {
         val d = engine.decks.getOrNull(deck)
         when (knob) {
-            // The fader's low end is its "+" side: 0 is fastest, 1 is slowest.
-            Flx4Knob.TEMPO -> if (d != null) onMain { tempoFader(deck, d, 1.0 - Math.round(value * 16383.0) / 8192.0) } // code 8192: exactly 0 %, as in Mixxx
+            // The fader's low end is its "-" side: 0 is slowest, 1 is fastest.
+            Flx4Knob.TEMPO -> if (d != null) onMain { tempoFader(deck, d, Math.round(value * 16383.0) / 8192.0 - 1.0) } // code 8192: exactly 0 %
             Flx4Knob.TRIM -> d?.trim = value
             Flx4Knob.EQ_HIGH -> d?.eqHigh = value
             Flx4Knob.EQ_MID -> d?.eqMid = value
@@ -1045,8 +1046,8 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         val current = engine.decks[index].tempoPosition
         return when {
             hardware.isNaN() || engine.decks[index].syncEnabled || abs(hardware - current) < TAKEOVER -> 0
-            hardware < current -> 1
-            else -> -1
+            hardware > current -> -1
+            else -> 1
         }
     }
 
@@ -1910,6 +1911,34 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         slider("Master level", engine.masterGain) { engine.masterGain = it }
         slider("Headphones level", engine.headphoneGain) { engine.headphoneGain = it }
         slider("Headphones mix: CUE ◄ ► MASTER", engine.headphoneMix) { engine.headphoneMix = it }
+        // A Bluetooth speaker plays 150-300 ms after the mixer: this offset draws the
+        // waveforms and TAP ahead by that much, so what is seen matches the sound heard.
+        val btLabel = TextView(this).apply {
+            text = "Bluetooth offset: ${engine.bluetoothOffsetMs} ms"
+            setTextColor(getColor(R.color.text_dim))
+            textSize = 13f
+        }
+        content.addView(btLabel)
+        content.addView(SeekBar(this).apply {
+            max = BT_OFFSET_MAX_MS
+            progress = engine.bluetoothOffsetMs.coerceIn(0, BT_OFFSET_MAX_MS)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                    engine.bluetoothOffsetMs = progress
+                    preferences.edit().putInt(PREF_BT_OFFSET_MS, progress).apply()
+                    btLabel.text = "Bluetooth offset: $progress ms"
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar) {}
+            })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        content.addView(TextView(this).apply {
+            text = "Only on a Bluetooth output. Waveforms and TAP go ahead by this delay to line up " +
+                "with the speaker. Start around 200 ms, look at a kick on screen, listen to the beat " +
+                "from the speaker, and move the slider until the two line up."
+            setTextColor(getColor(R.color.text_dim))
+            textSize = 12f
+        })
         content.addView(CheckBox(this).apply {
             text = "Headphones over 2 channels: master mono left, headphones mono right. " +
                 "With the FLX4: its rear switch on MONO (Android) first, when its headphones stay silent " +
@@ -1960,6 +1989,8 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         const val PREF_WAVE_SHARE = "wave_share"
         const val PREF_SPLIT = "phones_over_2" // not "split_cue": up to 0.6.0 that box did nothing on the FLX4 and may be left ticked
         const val PREF_ZOOM = "zoom"
+        const val PREF_BT_OFFSET_MS = "bt_offset_ms"
+        const val BT_OFFSET_MAX_MS = 600
         const val PREF_DISABLE_UPRIGHT = "disable_upright"
         const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
         const val PREF_RECORDING_TREE = "recording_tree"

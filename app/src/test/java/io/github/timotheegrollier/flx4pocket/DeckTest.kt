@@ -851,6 +851,63 @@ class DeckTest {
     }
 
     @Test
+    fun `the sync reference passes to the playing deck when the master is taken hold of`() {
+        val other = master(126.0)
+        other.seekTo(1.0)
+        other.togglePlay()
+        deck.seekTo(1.0)
+        deck.togglePlay()
+        assertTrue(deck.engageSync(other))
+        repeat((0.5 * Deck.SAMPLE_RATE / 256).toInt()) {
+            deck.render(256, l, r, other)
+            other.render(256, l, r, null)
+        }
+        assertEquals(0.0, BeatGrid.phaseError(other.phase(), deck.phase()), 1e-3)
+
+        // The DJ takes hold of the master: the follower, which is playing, becomes the reference.
+        val speed = deck.effectiveBpm()
+        assertTrue(other.followSync(deck))
+        deck.releaseSync()
+        assertFalse("the playing deck is free and keeps its speed", deck.syncEnabled)
+        assertEquals(speed, deck.effectiveBpm(), 1e-6)
+        assertTrue("the touched deck follows it", other.syncEnabled)
+        assertEquals(speed, other.effectiveBpm(), 1e-6)
+
+        var frames = 0L
+        fun blocks(seconds: Double) {
+            val n = (seconds * Deck.SAMPLE_RATE / 256).toInt().coerceAtLeast(1)
+            repeat(n) {
+                deck.render(256, l, r, null)
+                other.render(256, l, r, deck)
+            }
+            frames += n * 256L
+        }
+        blocks(1.0)
+        val before = deck.positionSec
+        frames = 0L
+        repeat(6) {
+            other.bend(5) // the DJ pushes the touched deck's jog
+            blocks(0.05)
+        }
+        blocks(0.5)
+        assertEquals(
+            "the playing deck advanced at its own speed, untouched",
+            before + frames / Deck.SAMPLE_RATE.toDouble() * (speed / 120.0),
+            deck.positionSec,
+            1e-3
+        )
+        val offset = abs(BeatGrid.phaseError(deck.phase(), other.phase()))
+        assertTrue("the jog moved the touched deck ($offset)", offset > 0.025)
+        blocks(2.0)
+        assertEquals(
+            "the touched deck keeps the kick where the DJ put it",
+            offset,
+            abs(BeatGrid.phaseError(deck.phase(), other.phase())),
+            2e-3
+        )
+    }
+
+    @Test
     fun `background analysis grid does not overwrite manual TAP`() {
         deck.tapGrid(126.0)
         deck.setGrid(120.0, 0.25, 3.0, fromAnalysis = true)

@@ -147,9 +147,9 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
         volume.onChange = { deck.volume = it }
         pfl.setOnClickListener { deck.cueEnabled = !deck.cueEnabled }
 
-        // Like the hardware fader: pulling it down speeds the track up.
+        // Like the hardware fader: up speeds the track up.
         tempo.centered = true
-        tempo.onChange = { deck.setTempoNormalized((0.5 - it) * 2.0) }
+        tempo.onChange = { deck.setTempoNormalized((it - 0.5) * 2.0) }
         range.setOnClickListener { deck.cycleTempoRange() }
         key.setOnClickListener { deck.keyLock = !deck.keyLock }
 
@@ -235,7 +235,7 @@ class DeckPanel @JvmOverloads constructor(context: Context, attrs: AttributeSet?
         eqMid.show(deck.eqMid)
         eqLow.show(deck.eqLow)
         volume.show(deck.volume)
-        tempo.show((0.5 - deck.tempoPosition / 2.0).toFloat())
+        tempo.show((0.5 + deck.tempoPosition / 2.0).toFloat())
         vu.setLevel(level)
     }
 

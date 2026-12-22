@@ -109,6 +109,20 @@ class AudioEngine(context: Context) {
     var latencyMs: Int = 0
         private set
 
+    /**
+     * Extra delay of a Bluetooth speaker, in ms: the codec, the radio and the speaker's own
+     * processing, which Android does not report. Set by the DJ in AUDIO to line the waveforms
+     * and TAP up with the sound. Only counted while the output is Bluetooth.
+     */
+    @Volatile
+    var bluetoothOffsetMs: Int = 0
+
+    /** True while the mix goes to a Bluetooth output (speaker or headphones). */
+    val outputIsBluetooth: Boolean get() = isBluetoothSink(device)
+
+    /** Delay from the mixer to the ears, in ms: what the waveforms draw ahead by and TAP removes. */
+    val heardLatencyMs: Int get() = heardLatencyMs(latencyMs, outputIsBluetooth, bluetoothOffsetMs)
+
     /** Dropouts (underruns) since this output was opened: each one was heard as a click or a gap. */
     @Volatile
     var dropouts: Int = 0
@@ -209,7 +223,31 @@ class AudioEngine(context: Context) {
 
     fun setMasterDeck(index: Int) {
         masterDeckIndex = index.coerceIn(0, 1)
+        masterOpsSeen = decks[masterDeckIndex].manualOps
         decks[masterDeckIndex].releaseSync()
+    }
+
+    /** Master deck's [Deck.manualOps] count when the master role was last settled. */
+    @Volatile
+    private var masterOpsSeen = 0L
+
+    /**
+     * A DJ who takes hold of the sync master (play/pause, cue, seek, hot cue, beat jump, memory
+     * cue, jog, scratch, nudge) hands the reference to the deck that keeps playing, as Pioneer
+     * players do. The playing deck keeps its speed and position; the deck in the hand follows.
+     */
+    private fun handOverTouchedMaster() {
+        val master = decks[masterDeckIndex]
+        val follower = decks[1 - masterDeckIndex]
+        val touched = master.manualOps != masterOpsSeen
+        masterOpsSeen = master.manualOps
+        if (!touched || !follower.syncEnabled || !follower.playing) return
+        // Follow before release: the playing deck still carries its sync factor, so the hand
+        // over deck locks onto the speed it is playing at now.
+        if (!master.followSync(follower)) return
+        follower.releaseSync()
+        masterDeckIndex = 1 - masterDeckIndex
+        masterOpsSeen = decks[masterDeckIndex].manualOps
     }
 
     /** Routes the mix to [target], or to the system default output when null. */
@@ -336,17 +374,19 @@ class AudioEngine(context: Context) {
                     }
                 }
                 bt -> {
-                    // Bluetooth: probe unspecified rate (matches active A2DP/BLE codec without resampling),
-                    // 44.1 kHz (SBC/AAC native), and 48 kHz (BLE Audio / LDAC / aptX); USAGE_GAME signals
-                    // Android 13+ BT Low-Latency / LE Audio Game Mode. Keep probing to pick smallest bufferMs.
-                    optimal = consider(ch, 0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
-                        consider(ch, 0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME) ||
-                        consider(ch, 0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                        consider(ch, 0, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                        consider(ch, 44100, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                        consider(ch, 44100, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                        consider(ch, 48000, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME) ||
-                        consider(ch, 0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
+                    // Bluetooth: the first stream that opens is kept, so only one stream is ever open
+                    // on the link at a time (two open streams make the HAL share and resample them).
+                    // An unspecified rate comes first: it runs at the active A2DP / LE Audio codec's
+                    // own rate, while an explicit rate can move the stream to a resampled, deeper
+                    // buffer. USAGE_GAME asks Android 13+ for the low-latency link mode; explicit
+                    // rates are only a last resort.
+                    for (p in bluetoothProbes()) {
+                        val cand = sink.openCandidate(devId, ch, p.rate, p.isFloat, p.sharing, p.usage, profile)
+                            ?: continue
+                        best = cand
+                        optimal = true
+                        break
+                    }
                 }
                 else -> {
                     // Phone speaker / wired headphones: try UNSPECIFIED (0) first so MMAP/HAL picks its exact
@@ -667,6 +707,7 @@ class AudioEngine(context: Context) {
     private fun mixOneBlock(frames: Int, channels: Int, split: Boolean) {
         val deckA = decks[0]
         val deckB = decks[1]
+        handOverTouchedMaster()
         if (!decks[masterDeckIndex].playing && decks[1 - masterDeckIndex].playing &&
             !decks[1 - masterDeckIndex].syncEnabled
         ) setMasterDeck(1 - masterDeckIndex)
@@ -833,13 +874,15 @@ class AudioEngine(context: Context) {
                 underruns = out.underrunCount
                 dropouts = underruns - underrunsAtStart
                 calm = 0
-                if (shrunk) floorFrames = minOf(maxBufferFrames, bufferFrames + BLOCK)
-                shrunk = false
                 if (bufferFrames < maxBufferFrames) {
                     val grown = minOf(maxBufferFrames, bufferFrames + BLOCK)
                     bufferFrames = out.setBufferSizeInFrames(grown).takeIf { it > 0 } ?: bufferFrames
                     Log.w(TAG, "Underrun: buffer grown to $bufferFrames frames")
                 }
+                // A size that underran is needed: the calm shrink never goes below it again,
+                // so the buffer cannot drop back and glitch every few seconds.
+                floorFrames = maxOf(floorFrames, bufferFrames)
+                shrunk = false
             } else if (++calm >= calmBlocks && bufferFrames > floorFrames &&
                 (!deckA.playing && !deckB.playing || calm >= playCalmBlocks)
             ) {
@@ -874,6 +917,33 @@ class AudioEngine(context: Context) {
         private fun startFrames(rate: Int, target: AudioDeviceInfo?) =
             if (target != null && isUsbSink(target)) 2 * ((rate / 200 + 15) and 15.inv())
             else max(256, 2 * BLOCK)
+
+        /** Delay to the ears: the measured output delay, plus the Bluetooth offset on a Bluetooth link. */
+        internal fun heardLatencyMs(measuredMs: Int, bluetooth: Boolean, bluetoothOffsetMs: Int): Int =
+            measuredMs + if (bluetooth) bluetoothOffsetMs.coerceAtLeast(0) else 0
+
+        /** One AAudio stream to try: rate 0 = unspecified (the link's own rate). */
+        internal data class Probe(val rate: Int, val isFloat: Boolean, val sharing: Int, val usage: Int)
+
+        /**
+         * Bluetooth AAudio probe order, best first. Rate 0 keeps the active codec path and
+         * USAGE_GAME asks for the low-latency link; explicit rates come last because they can
+         * add resampling and a deeper buffer.
+         */
+        internal fun bluetoothProbes(): List<Probe> = listOf(
+            Probe(0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME),
+            Probe(0, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME),
+            Probe(0, false, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME),
+            Probe(0, true, AAudioOutput.SHARING_EXCLUSIVE, AAudioOutput.USAGE_GAME),
+            Probe(0, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA),
+            Probe(0, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA),
+            Probe(44100, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME),
+            Probe(44100, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME),
+            Probe(48000, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME),
+            Probe(48000, true, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_GAME),
+            Probe(44100, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA),
+            Probe(48000, false, AAudioOutput.SHARING_SHARED, AAudioOutput.USAGE_MEDIA)
+        )
 
         private const val HINT_TARGET_NS = 1_000_000L
         private const val SHRINK_AFTER_S = 10

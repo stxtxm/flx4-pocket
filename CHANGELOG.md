@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+
+- **Bluetooth offset (AUDIO settings):** a 0-600 ms slider that draws the waveforms and TAP
+  ahead by the speaker's delay (codec, radio, speaker processing), so the beat on screen lines
+  up with the sound heard. It applies only on a Bluetooth output, is saved across launches and
+  is added to the delay Android reports. Start around 200 ms and adjust by ear.
+
+### Fixed
+
+- **Beat sync: touching one deck no longer drags the other.** With SYNC on, touching the sync
+  master (play/pause, cue, seek, hot cue, beat jump, memory cue, jog, scratch, nudge) hands the
+  master role to the deck that keeps playing, as on Pioneer players: the playing deck folds its
+  sync factor into its own tempo and plays free without moving, and the touched deck follows it,
+  keeping the DJ's manual kick offset. Before, the synced deck chased the master's hand and
+  jumped or bent out of its beat. Also fixed in the reverse direction: touching the other deck
+  gives the reference back the same way.
+- **Bluetooth latency (Pixel 9a + Sony speaker):** the Bluetooth AAudio stream now uses the
+  link's own sample rate with a single open stream (no resampling mixer, no second stream
+  sharing the link), requests `USAGE_GAME` low-latency mode first, and keeps the smallest
+  buffer the Bluetooth HAL accepts. The adaptive buffer no longer shrinks back below a size
+  that underran, so it cannot glitch and re-grow every calm period. Explicit 44.1/48 kHz
+  rates are a last resort only.
+- **Tempo fader direction:** pulling the FLX4 tempo fader up now speeds the track up, and
+  lowering it slows the track down (`rate = value / 8192 − 1`). The same goes for the on-screen
+  fader and the takeover arrow.
+
 ## 0.8.6
 
 ### Fixed

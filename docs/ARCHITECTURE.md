@@ -59,25 +59,37 @@ and rate match the HAL without software resampling or spatial processing.
 `PROFILE_BLUETOOTH`) for those two output families only: on USB interfaces such
 as the DDJ-FLX4 it probes `EXCLUSIVE` and `SHARED` modes across native/unspecified rates and formats and
 falls back to Android 14+ `getSupportedMixerAttributes` /
-`setPreferredMixerAttributes` with `USAGE_MEDIA`; on Bluetooth it probes
-unspecified/44.1/48 kHz with `USAGE_GAME` to request Android 13+ BT
-Low-Latency / LE Audio Game Mode. The phone's built-in speaker and "Phone
+`setPreferredMixerAttributes` with `USAGE_MEDIA`; on Bluetooth it keeps the
+first stream that opens (one stream on the link at a time) and tries the
+unspecified rate with `USAGE_GAME` first, so the stream runs at the active
+A2DP / LE Audio codec's own rate without resampling and asks Android 13+ for
+its BT Low-Latency / LE Audio Game Mode. Explicit 44.1/48 kHz rates are only
+tried when every unspecified-rate probe is refused. The phone's built-in speaker and "Phone
 default" keep the `AudioTrack` path. Both AAudio candidate selection and
 `AudioTrack` fallback avoid 4-channel streams where the HAL does not mix them
 natively (such as the Pixel 9 family). The status line shows `AAudio` / `fast`
 when low-latency is active, sample rate, and measured output delay.
+
+**Bluetooth offset.** `AudioEngine.heardLatencyMs` is the measured delay plus
+`bluetoothOffsetMs` while the output is a Bluetooth sink (`outputIsBluetooth`).
+The AUDIO settings slider (0-600 ms, saved as `bt_offset_ms`) sets it. The
+waveforms draw ahead by it (`WaveformView.latency`), TAP removes it, and the
+status line shows the total; other outputs ignore it.
 
 **Buffer.** USB AAudio streams start near two hardware bursts (~8–10 ms when
 bursts are 4–5 ms, floored around ~6 ms on tiny USB periods); Bluetooth and
 low-latency direct phone/wired streams start at 1 burst (~4 ms floor on
 low-latency speaker HALs, avoiding doubling large BT bursts), and callback #8
 immediately trims the stream buffer if Android pre-allocated larger headroom.
-Both native and `AudioTrack` backends monitor underruns
-(`AAudioStream_getXRunCount` / `AudioTrack.getUnderrunCount`), growing by one
-burst/64-frame block after a glitch (up to a ~40 ms direct/USB or ~83 ms BT
-ceiling) and shrinking back toward the active floor after 10 s idle or 30 s of
-glitch-free playback, pinning any size that underruns again so one stall never
-inflates latency for the rest of the set.
+When the Bluetooth HAL refuses a size, the app steps up one burst at a time and
+takes the smallest size it accepts. Both native and `AudioTrack` backends
+monitor underruns (`AAudioStream_getXRunCount` / `AudioTrack.getUnderrunCount`),
+growing by one burst/64-frame block after a glitch (up to a ~40 ms direct/USB or
+~69 ms / 3-burst BT ceiling) and shrinking back toward the active floor after
+10 s idle or 30 s of glitch-free playback. The floor is pinned at the size that
+needed growing after any underrun, so the buffer cannot drop back and glitch
+again every calm period, and one stall never inflates latency for the rest of
+the set.
 
 **Controller input.** MIDI bytes are decoded on the MIDI port's own reader
 thread, raised to audio priority. Performance controls (knobs and faders except
@@ -94,7 +106,9 @@ reports how long each block took to mix (not the blocking write), against a
 **Bluetooth.** A Bluetooth output (chosen in AUDIO, or reached by "Phone
 default") gets the game usage and no spatializing: from Android 14 a fast
 stream with that usage asks the link for its low-latency mode, where the
-headset and codec offer one. Wired outputs keep the media usage.
+headset and codec offer one. It also keeps the link's own sample rate (no
+resampling mixer in the path) and a single stream on the link. Wired outputs
+keep the media usage.
 
 Per block:
 
@@ -258,6 +272,13 @@ the same reason.
   `TAP` resets the offset to zero beat-to-beat lock. A beat roll or loop point
   held under the jog is likewise left alone, and a settled loop aligns like
   the rest of the deck so its first kick stays on the master's kick as it wraps.
+  The same hold applies the other way round: when the DJ takes hold of the sync
+  master itself (play/pause, cue, seek, hot cue, beat jump, memory cue, jog,
+  scratch, nudge; counted in `Deck.manualOps`), `AudioEngine.handOverTouchedMaster`
+  hands the reference over to the deck that keeps playing, as on Pioneer
+  players. The playing deck folds its sync factor into its own tempo and plays
+  free, untouched; the touched deck follows it and its manual move becomes the
+  held `syncPhaseOffset`. Touching the master never drags the synced deck.
   `moveGrid` carries the loop points with an anchor correction, so a wrap does
   not put the deck back on the old phase. The initial snap and the running
   correction crossfade over 12 ms; a parked master gives one alignment at the

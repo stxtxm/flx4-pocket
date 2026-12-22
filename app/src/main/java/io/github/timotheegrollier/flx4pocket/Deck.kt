@@ -100,6 +100,20 @@ class Deck(val index: Int) {
     /** Pitch bend held from the touch UI, as a fraction of speed (e.g. 0.04). */
     @Volatile
     var nudge: Double = 0.0
+        set(value) {
+            if (value != 0.0 && field != value) manualOps++
+            field = value
+        }
+
+    /**
+     * Counts the DJ's manual moves of this deck: play/pause, cue, seek, hot cue, beat jump,
+     * memory cue, jog, scratch, nudge. The mixer uses it to hand the sync master role to the
+     * deck that keeps playing, as Pioneer players do, so touching the master never drags the
+     * synced deck.
+     */
+    @Volatile
+    internal var manualOps: Long = 0L
+        private set
 
     @Volatile
     var cuePointSec: Double = 0.0
@@ -295,6 +309,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun togglePlay() {
         if (source == null) return
+        manualOps++
         if (playing) {
             // PLAY while CUE is held: the deck keeps playing once CUE is released, as on CDJs.
             if (!cuePreview) playing = false
@@ -313,6 +328,7 @@ class Deck(val index: Int) {
 
     @Synchronized
     fun pause() {
+        manualOps++
         playing = false
         cuePreview = false
         syncLaunchPending = false
@@ -328,6 +344,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun cueDown() {
         if (source == null) return
+        manualOps++
         when {
             playing -> {
                 playing = false
@@ -353,6 +370,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun cueUp() {
         if (!cuePreview) return
+        manualOps++
         cuePreview = false
         playing = false
         syncLaunchPending = false
@@ -362,10 +380,16 @@ class Deck(val index: Int) {
     }
 
     @Synchronized
-    fun seekTo(seconds: Double) = seekToInternal(seconds)
+    fun seekTo(seconds: Double) {
+        manualOps++
+        seekToInternal(seconds)
+    }
 
     @Synchronized
-    fun seekBy(seconds: Double) = seekToInternal(positionSec + seconds)
+    fun seekBy(seconds: Double) {
+        manualOps++
+        seekToInternal(positionSec + seconds)
+    }
 
     // ------------------------------------------------------------------
     // Tempo, bend, scratch
@@ -399,6 +423,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun bend(ticks: Int) {
         if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
+        manualOps++
         if (playing) {
             // About 1 ms of travel per tick at 128 frames, half of it within 20 ms; the time
             // constant keeps that feel when the mixer's block size changes.
@@ -418,6 +443,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun search(ticks: Int) {
         if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
+        manualOps++
         if (!playing) {
             seekToInternal(positionSec + ticks * SEARCH_TICK_SECONDS)
             updatePausedSyncOffset()
@@ -429,6 +455,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun scratchBegin() {
         if (source == null || adjusting || scratching) return
+        manualOps++
         scratching = true
         scratchPending = 0.0
         scratchRate = 0.0
@@ -686,6 +713,26 @@ class Deck(val index: Int) {
     }
 
     /**
+     * Follows [master] from now on without moving: the tempo is matched, and the phase lock
+     * starts on the next block from where this deck stands. Used when the sync master role moves
+     * to the other deck because the DJ took hold of this one (jog, scratch, cue, seek, play or
+     * pause), so the deck that keeps playing never chases the master's hand.
+     */
+    @Synchronized
+    fun followSync(master: Deck): Boolean {
+        if (!grid.valid || !master.grid.valid || source == null) return false
+        syncGrids = Double.NaN // choose the octave again
+        followTempo(master)
+        syncEnabled = true
+        syncLaunchPending = false
+        syncLaunchWaiting = false
+        syncPrevWaitBeats = Double.MAX_VALUE
+        syncPhaseOffset = 0.0
+        jogAdjustingSync = false
+        return true
+    }
+
+    /**
      * Takes [master]'s tempo. 87 against 174 BPM is the same tempo: the nearer of half, same and
      * double speed, chosen at SYNC or when a grid changes, never because the master's fader moved.
      */
@@ -822,6 +869,7 @@ class Deck(val index: Int) {
         } ?: return
         calledMemory = cue
         cuePointSec = cue.inSec
+        manualOps++
         playing = false
         cuePreview = false
         seekToInternal(cue.inSec)
@@ -914,6 +962,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun beatJump(beats: Double) {
         if (source == null) return
+        manualOps++
         var shift = beats * beatSeconds()
         if (loopActive) {
             // rekordbox's loop move: during a loop, the loop jumps with the deck.
@@ -949,11 +998,15 @@ class Deck(val index: Int) {
                     existing == null -> hotCues = hotCues.copyOf().also { it[pad] = snap(positionSec) }
                     // Quantize, as in rekordbox: a playing deck jumps at once but stays as far into its beat.
                     quantize && playing && grid.valid -> {
+                        manualOps++
                         val beat = grid.secondsPerBeat()
                         val target = existing + BeatGrid.phaseError(phase(), grid.phase(existing)) * beat
                         seekToInternal(if (target < 0.0) target + beat else target)
                     }
-                    else -> seekToInternal(existing)
+                    else -> {
+                        manualOps++
+                        seekToInternal(existing)
+                    }
                 }
             }
             PAD_BEAT_LOOP -> toggleBeatLoop(LOOP_BEATS[pad])

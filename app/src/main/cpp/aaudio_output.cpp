@@ -228,15 +228,18 @@ static aaudio_data_callback_result_t onData(
             __atomic_store_n(&ctx->dropouts, xrun - ctx->xRunAtStart, __ATOMIC_RELAXED);
             ctx->calmBlocks = 0;
             int32_t cur = __atomic_load_n(&ctx->curBufferFrames, __ATOMIC_RELAXED);
-            if (ctx->shrunk) {
-                ctx->floorFrames = minVal(ctx->maxTargetFrames, cur + ctx->burstFrames);
-            }
-            ctx->shrunk = false;
             if (cur < ctx->maxTargetFrames) {
                 int32_t grown = minVal(ctx->maxTargetFrames, cur + ctx->burstFrames);
                 aaudio_result_t set = gApi.setBufferSizeInFrames(stream, grown);
-                if (set > 0) __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
+                if (set > 0) {
+                    __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
+                    cur = set;
+                }
             }
+            // A size that underran is needed: the calm shrink stays at or above it, so the
+            // buffer cannot drop back and glitch again every calm period.
+            ctx->floorFrames = maxVal(ctx->floorFrames, cur);
+            ctx->shrunk = false;
         } else {
             ctx->calmBlocks += 8;
             bool isPlaying = __atomic_load_n(&ctx->playing, __ATOMIC_RELAXED) != 0;
@@ -374,7 +377,7 @@ Java_io_github_timotheegrollier_flx4pocket_AAudioNative_nativeOpen(
     const bool btProfile = (profile == 2);
     const bool directLowLat = (profile == 0 && actualPerf == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     const int32_t maxCeil = btProfile
-        ? maxVal<int32_t>(ctx->burstFrames * 4, ctx->sampleRate / 12)
+        ? maxVal<int32_t>(ctx->burstFrames * 3, ctx->sampleRate / 20)
         : maxVal<int32_t>(ctx->burstFrames * 6, ctx->sampleRate / 25);
     ctx->maxTargetFrames = minVal<int32_t>(ctx->capacityFrames, maxCeil);
 
@@ -388,6 +391,14 @@ Java_io_github_timotheegrollier_flx4pocket_AAudioNative_nativeOpen(
         ((minInitial + ctx->burstFrames - 1) / ctx->burstFrames) * ctx->burstFrames
     );
     aaudio_result_t tuned = gApi.setBufferSizeInFrames(stream, wanted);
+    if (btProfile && tuned <= 0) {
+        // The Bluetooth HAL often refuses a buffer below its own minimum: step up a burst
+        // at a time and take the smallest size it accepts.
+        for (int32_t w = wanted + ctx->burstFrames; w <= ctx->maxTargetFrames; w += ctx->burstFrames) {
+            tuned = gApi.setBufferSizeInFrames(stream, w);
+            if (tuned > 0) break;
+        }
+    }
     int32_t curBuf = tuned > 0 ? tuned : gApi.getBufferSizeInFrames(stream);
     __atomic_store_n(&ctx->curBufferFrames, curBuf, __ATOMIC_RELAXED);
     ctx->floorFrames = curBuf;

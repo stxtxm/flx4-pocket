@@ -1,5 +1,6 @@
 package io.github.timotheegrollier.flx4pocket
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,5 +46,28 @@ class AudioEngineTest {
         assertTrue(lowLatExcl.score() > lowLatExclLargerBuf.score())
         assertTrue(lowLatExclLargerBuf.score() > lowLatShared.score())
         assertTrue(lowLatShared.score() > normalLarge.score())
+    }
+
+    @Test
+    fun `Bluetooth offset delays the waveforms only on a Bluetooth output`() {
+        assertEquals("no offset without a Bluetooth link", 110, AudioEngine.heardLatencyMs(110, false, 250))
+        assertEquals("speaker delay added on Bluetooth", 360, AudioEngine.heardLatencyMs(110, true, 250))
+        assertEquals("offset alone when Android reports no delay yet", 250, AudioEngine.heardLatencyMs(0, true, 250))
+        assertEquals("a negative offset never advances the waveform", 110, AudioEngine.heardLatencyMs(110, true, -50))
+    }
+
+    @Test
+    fun `Bluetooth probes the link's own rate with game usage before any explicit rate`() {
+        val probes = AudioEngine.bluetoothProbes()
+        val first = probes.first()
+        assertEquals("unspecified rate keeps the codec path, no resampling", 0, first.rate)
+        assertEquals(AAudioOutput.USAGE_GAME, first.usage)
+        assertEquals(AAudioOutput.SHARING_SHARED, first.sharing)
+        val firstExplicit = probes.indexOfFirst { it.rate != 0 }
+        assertTrue("every unspecified-rate probe comes before explicit rates", firstExplicit > 0)
+        assertTrue("a rate-0 shared game probe exists", probes.any {
+            it.rate == 0 && it.sharing == AAudioOutput.SHARING_SHARED && it.usage == AAudioOutput.USAGE_GAME
+        })
+        assertTrue("explicit rates are the last resort", probes.drop(firstExplicit).all { it.rate != 0 })
     }
 }
