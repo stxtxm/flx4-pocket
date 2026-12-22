@@ -130,7 +130,7 @@ class Flx4DecoderTest {
         assertEquals(listOf("button 0 FX_CHANNEL true"), send(0x94, 0x10, 0x7F))
         assertTrue(send(0x94, 0x10, 0x7F).isEmpty())
         assertTrue("CH_FX_2 mirror is deduplicated", send(0x95, 0x10, 0x7F).isEmpty())
-        assertEquals(listOf("knob -1 CROSSFADER 0.508"), send(0xB6, 0x1F, 0x41))
+        assertEquals(listOf("knob -1 CROSSFADER 0.508"), send(0xB6, 0x1F, 0x41, 0x3F, 0x00))
 
         decoder.reset() // reconnection: the next answer applies again
         assertEquals(listOf("knob -1 FX_DEPTH 0.500"), send(0xB4, 0x02, 0x40))
