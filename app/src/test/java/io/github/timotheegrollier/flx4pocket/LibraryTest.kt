@@ -35,4 +35,14 @@ class LibraryTest {
         assertFalse(Library.inFolder("Music/Housework", "Music/House"))
         assertFalse(Library.inFolder("Music", "Music/House"))
     }
+
+    @Test
+    fun `m4a and mp4 are audio, pending downloads and videos are not`() {
+        assertTrue(Library.isAudioFile("track.m4a", "audio/mp4"))
+        assertTrue("an AAC .mp4 typed as video", Library.isAudioFile("track.mp4", "video/mp4"))
+        assertTrue(Library.isAudioFile("track.MP4", ""))
+        assertTrue("an audio MIME type is enough", Library.isAudioFile("weird", "audio/mpeg"))
+        assertFalse(Library.isAudioFile("track.mp3.pending", "audio/mpeg"))
+        assertFalse(Library.isAudioFile("movie.mkv", "video/x-matroska"))
+    }
 }

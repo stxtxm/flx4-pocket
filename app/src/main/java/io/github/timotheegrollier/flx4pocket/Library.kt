@@ -108,7 +108,7 @@ class Library(private val context: Context) {
                             queue.add(id to "$path/$name")
                             continue
                         }
-                        if (!isAudio(name, mime)) continue
+                        if (!isAudioFile(name, mime)) continue
                         val modified = if (modifiedIndex >= 0) cursor.getLong(modifiedIndex) else 0L
                         val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
                         result.add(Track(uri, name, modified, path, treeUri))
@@ -120,14 +120,6 @@ class Library(private val context: Context) {
         }
     }
 
-    private fun isAudio(name: String, mime: String): Boolean {
-        // Android download providers expose incomplete files as `*.pending`; don't show/try to decode them.
-        if (name.endsWith(".pending", ignoreCase = true)) return false
-        if (mime.startsWith("audio/")) return true
-        val extension = name.substringAfterLast('.', "").lowercase()
-        return extension in AUDIO_EXTENSIONS
-    }
-
     companion object {
         /** Folder of the tracks added one by one. */
         const val ADDED_FILES = "Added tracks"
@@ -137,8 +129,21 @@ class Library(private val context: Context) {
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
         private val AUDIO_EXTENSIONS = setOf(
-            "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "aiff", "aif", "wma"
+            "mp3", "m4a", "m4b", "mp4", "aac", "wav", "flac", "ogg", "oga", "opus", "aiff", "aif", "wma"
         )
+
+        /**
+         * True for a file the decoder can read: an audio MIME type, or one of the known
+         * extensions. `.mp4`/`.m4b` are often just AAC in an MP4 container (their MIME type
+         * says video/mp4), so the extension counts too: only their audio track is played.
+         */
+        internal fun isAudioFile(name: String, mime: String): Boolean {
+            // Android download providers expose incomplete files as `*.pending`; don't show/try to decode them.
+            if (name.endsWith(".pending", ignoreCase = true)) return false
+            if (mime.startsWith("audio/")) return true
+            val extension = name.substringAfterLast('.', "").lowercase()
+            return extension in AUDIO_EXTENSIONS
+        }
 
         /**
          * The folder column: "all" first, then every folder holding tracks and its
@@ -345,6 +350,24 @@ object TrackAnalyzer {
         val waveform = builder?.waveform ?: return
         waveform.complete = true
         if (decoded) runCatching { waveform.write(cache.waveformFile(track)) }
+    }
+
+    /**
+     * Decodes [track] for its beat grid only, without building the waveform: what the
+     * library's BPM column needs, at the cheapest cost. Blocking; on a worker thread.
+     */
+    fun bpmOnly(context: Context, track: Track, cancelled: () -> Boolean): BpmAnalyzer.Result? {
+        var onsets: BpmAnalyzer.Onsets? = null
+        var duration = 0.0
+        PcmDecoder.decode(context, track.uri) { stereo, frames, sampleRate, durationSec ->
+            duration = durationSec
+            val energy = onsets ?: BpmAnalyzer.Onsets(sampleRate, durationSec).also { onsets = it }
+            energy.add(stereo, frames)
+            !cancelled() && energy.seconds < GRID_SECONDS
+        }
+        if (cancelled()) return null
+        val estimate = onsets?.estimate() ?: return null
+        return BpmAnalyzer.Result(estimate.bpm, estimate.anchorSec, estimate.confidence, duration)
     }
 
     private const val PREVIEW_SECONDS = 60.0

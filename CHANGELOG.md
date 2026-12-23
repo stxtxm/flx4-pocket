@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.11.4
+
+### Added
+
+- **Automatic BPM of the library:** after a scan, a background pass decodes
+  every track that has no grid yet for its tempo only (no waveform), one track
+  at a time at the lowest priority, and the BPM shows up in the list by itself.
+  It pauses while a deck plays or a loaded track is being analysed, so a set
+  never shares its CPU with it.
+- **Quick rescan:** the ↻ button in the library header rescans the folders and
+  starts the BPM pass for the missing tracks; a long press re-analyses every
+  track (with a confirmation). The header also shows the progress
+  (`BPM 12/340`).
+- **.mp4 / .m4b files:** they are listed and played like any other file (only
+  their audio track), and the file picker shows them. `.m4a` was already
+  accepted.
+
+### Changed
+
+- A track's BPM row refreshes as soon as its grid arrives, from a load or from
+  the background pass.
+
 ## 0.11.3
 
 ### Fixed

@@ -360,6 +360,12 @@
                     android:layout_marginEnd="10dp"
                     android:textColor="@color/text_dim"
                     android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/library_rescan"
+                    style="@style/Btn.Wrap"
+                    android:contentDescription="Rescan the folders and the missing BPMs (long press: every BPM)"
+                    android:text="↻" />
             </LinearLayout>
 
             <LinearLayout

@@ -369,8 +369,15 @@ first grid after one minute, so a deck can sync at once, then the final one
 from the whole track (up to ten minutes). The waveform is handed to the deck
 immediately and fills in while it is drawn. Results are cached: grid and hot
 cues in SharedPreferences, waveforms as files in the cache directory, keyed by
-document URI and modification time. Grids from older analysers only label
-the library until their track is loaded and analysed again.
+document URI and modification time. Only the current analyser's grid is used:
+an older one is dropped and the track analysed again.
+
+The library also fills the BPM column by itself: after a scan, a background
+pass (`library-bpm`, lowest priority) decodes every track without a grid for
+its tempo only (`TrackAnalyzer.bpmOnly`, no waveform), one at a time, and
+pauses while a deck plays or a loaded track is analysed. The ↻ button in the
+library header rescans the folders and starts it for the missing tracks; a long
+press re-analyses every track.
 
 ## Beat grid
 
@@ -494,6 +501,7 @@ destroyed.
 | `flx4-recorder`, while REC is on | PCM conversion and file writes |
 | worker pool (4) | folder scan, track load, update check / download |
 | `track-analysis` (min priority) | one at a time: beat grid + waveform analysis |
+| `library-bpm` (min priority) | background BPM pass over the library, paused during a set |
 
 Deck transport methods and `Deck.render()` are synchronized on the deck; plain
 mixer parameters are volatile.

@@ -120,6 +120,12 @@ Built for a **Pixel 9a** first, compatible with Android 8.0+ (API 26).
   waveforms, so the playing deck and its remaining time stay in sight. With
   the FLX4: BROWSE press moves between the folders and the tracks, as in
   rekordbox.
+- BPM of a whole folder: the app analyses the tracks of the library in the
+  background, one at a time, and shows each tempo in the list as it comes
+  (it pauses while a deck plays). **↻** rescans the folders and the missing
+  BPMs; a long press of it re-analyses every track.
+- .m4a, .m4b and .mp4 (AAC) files load like any other: for an .mp4 only its
+  audio track is played.
 - A deck that is playing refuses a new track (load lock): pause it first.
 - A few seconds after loading, the whole track is in memory, so hot cues,
   loops and jumps play at once, with a short crossfade instead of a click.

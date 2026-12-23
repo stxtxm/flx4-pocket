@@ -150,6 +150,22 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private val scanWorker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "library-scan").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
     }
+    /**
+     * The library's BPM pass: one track at a time at the lowest priority, and only while no
+     * deck plays, so a set never shares its CPU with a decode. BPMs then show up in the list
+     * by themselves, and a tap on ↻ rescans.
+     */
+    private val bpmWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "library-bpm").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }
+    /** Restarts the BPM pass: a pass with an older generation stops at its next track. */
+    private val bpmGeneration = AtomicInteger()
+    @Volatile
+    private var bpmTotal = 0
+    @Volatile
+    private var bpmDone = 0
+    /** A loaded track's own analysis is running: the library pass waits for it. */
+    private val analysisBusy = AtomicInteger()
     private val libraryGeneration = AtomicInteger()
     private val rowsRefreshQueued = AtomicBoolean()
     private val loadedTracks = arrayOfNulls<Track>(2)
@@ -332,6 +348,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         engine.close()
         work.shutdownNow()
         analysisWorker.shutdownNow()
+        bpmWorker.shutdownNow()
         infoWorker.shutdownNow()
         scanWorker.shutdownNow()
         getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focusRequest)
@@ -560,6 +577,24 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         findViewById<View>(R.id.library_folder).setOnClickListener { chooseFolder() }
         findViewById<View>(R.id.library_files).setOnClickListener { chooseFiles() }
         findViewById<View>(R.id.library_playlist).setOnClickListener { newPlaylist(null) }
+        findViewById<View>(R.id.library_rescan).apply {
+            setOnClickListener {
+                scanLibrary()
+                startBpmScan()
+            }
+            setOnLongClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Rescan every BPM?")
+                    .setMessage(
+                        "Every track is decoded again to recompute its BPM and beat grid. " +
+                            "It runs in the background, one track at a time, and pauses while a deck plays."
+                    )
+                    .setPositiveButton("Rescan") { _, _ -> startBpmScan(force = true) }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+                true
+            }
+        }
         sortButton = findViewById(R.id.library_sort)
         sortButton.setOnClickListener {
             sortByBpm = !sortByBpm
@@ -1311,7 +1346,9 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private fun chooseFiles() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("audio/*")
+            // .mp4/.m4b files are often AAC and typed as video/mp4: let the picker show them too.
+            .setType("*/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "video/mp4", "application/mp4"))
             .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         try {
@@ -1435,6 +1472,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         tracks.addAll(found)
         refreshFolders()
         readLibrary()
+        startBpmScan()
     }
 
     /**
@@ -1471,6 +1509,52 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                     refreshRows(generation)
                 }
                 if (!current()) return@execute
+            }
+        }
+    }
+
+    /**
+     * Analyses the BPM of the library tracks that have no grid yet (all of them with [force]),
+     * one at a time on [bpmWorker]. It waits while a deck plays or a loaded track's own
+     * analysis runs, so it never competes with a set, and it stops when a newer pass starts.
+     */
+    private fun startBpmScan(force: Boolean = false) {
+        val generation = bpmGeneration.incrementAndGet()
+        val snapshot = tracks.toList()
+        bpmWorker.execute {
+            val pending = snapshot.count { force || !cache.analysed(it) }
+            if (bpmGeneration.get() != generation) return@execute
+            bpmTotal = pending
+            bpmDone = 0
+            ui.post { filterTracks() }
+            if (pending == 0) return@execute
+            var done = 0
+            for (track in snapshot) {
+                if (bpmGeneration.get() != generation) return@execute
+                if (!force && cache.analysed(track)) continue
+                // A set comes first: no decode while a deck plays, none next to a load's analysis,
+                // and none in the background with the screen off.
+                while (!resumed || engine.decks.any { it.playing } || analysisBusy.get() > 0) {
+                    if (bpmGeneration.get() != generation) return@execute
+                    try {
+                        Thread.sleep(1000)
+                    } catch (_: InterruptedException) {
+                        return@execute
+                    }
+                }
+                val result = TrackAnalyzer.bpmOnly(this, track, { bpmGeneration.get() != generation })
+                if (result != null) cache.put(track, result)
+                done++
+                val progress = done
+                ui.post {
+                    bpmDone = progress
+                    filterTracks()
+                }
+            }
+            ui.post {
+                bpmTotal = 0
+                bpmDone = 0
+                filterTracks()
             }
         }
     }
@@ -1605,11 +1689,17 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             val deck = engine.decks[onDeck]
             val token = loadTokens.get(onDeck)
             analysisWorker.execute {
-                TrackAnalyzer.analyze(
-                    this, track, cache, { loadTokens.get(onDeck) != token },
-                    onWaveform = { waveform -> ui.post { deck.waveform = waveform } },
-                    onGrid = { grid -> ui.post { deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true) } }
-                )
+                analysisBusy.incrementAndGet()
+                try {
+                    TrackAnalyzer.analyze(
+                        this, track, cache, { loadTokens.get(onDeck) != token },
+                        onWaveform = { waveform -> ui.post { deck.waveform = waveform } },
+                        onGrid = { grid -> ui.post { deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true) } }
+                    )
+                } finally {
+                    analysisBusy.decrementAndGet()
+                }
+                ui.post { filterTracks() }
             }
         }
         filterTracks()
@@ -1707,11 +1797,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         }
         trackAdapter.notifyDataSetChanged()
         libraryEmpty.visibility = if (tracks.isEmpty()) View.VISIBLE else View.GONE
-        libraryInfo.text = when {
+        libraryInfo.text = (when {
             tracks.isEmpty() -> "No music yet"
             visibleTracks.size == tracks.size -> "${tracks.size} tracks"
             else -> "${visibleTracks.size} of ${tracks.size}"
-        } + if (matchMaster) " · match" else ""
+        } + if (matchMaster) " · match" else "") +
+            (if (bpmTotal > 0) " · BPM $bpmDone/$bpmTotal" else "")
     }
 
     /**
@@ -1805,11 +1896,23 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                     onLoaded(deck)
                 }
                 analysisWorker.execute {
-                    TrackAnalyzer.analyze(
-                        this, track, cache, stale,
-                        onWaveform = { waveform -> ui.post { if (!stale()) deck.waveform = waveform } },
-                        onGrid = { grid -> ui.post { if (!stale()) deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true) } }
-                    )
+                    analysisBusy.incrementAndGet()
+                    try {
+                        TrackAnalyzer.analyze(
+                            this, track, cache, stale,
+                            onWaveform = { waveform -> ui.post { if (!stale()) deck.waveform = waveform } },
+                            onGrid = { grid ->
+                                ui.post {
+                                    if (!stale()) {
+                                        deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true)
+                                        trackAdapter.notifyDataSetChanged()
+                                    }
+                                }
+                            }
+                        )
+                    } finally {
+                        analysisBusy.decrementAndGet()
+                    }
                 }
             } catch (e: Exception) {
                 ui.post {
