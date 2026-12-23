@@ -37,6 +37,10 @@ class Flx4DecoderTest {
             events += "browse $delta $shift"
         }
 
+        override fun onMonoSwitch(mono: Boolean) {
+            events += "mono $mono"
+        }
+
         override fun onUnmappedMessage(status: Int, data1: Int, data2: Int) {
             unmapped += String.format(java.util.Locale.US, "0x%02X 0x%02X 0x%02X", status, data1, data2)
         }
@@ -104,6 +108,22 @@ class Flx4DecoderTest {
         assertEquals(listOf("mode 1 ${Deck.PAD_FX2}"), send(0x91, 0x6B, 0x7F))
         assertEquals(listOf("mode 0 ${Deck.PAD_BEAT_LOOP}"), send(0x90, 0x6D, 0x7F))
         assertTrue("releasing a mode button does nothing", send(0x90, 0x6D, 0x00).isEmpty())
+    }
+
+    @Test
+    fun `Android MONO switch is decoded on the mixer channel and deduplicated`() {
+        assertEquals(listOf("mono true"), send(0x96, 0x6D, 0x7F))
+        assertTrue("keep-alive repeats are dropped", send(0x96, 0x6D, 0x7F).isEmpty())
+        assertEquals(listOf("mono false"), send(0x96, 0x6D, 0x00))
+        assertTrue(send(0x96, 0x6D, 0x00).isEmpty())
+        assertEquals(
+            "BEAT LOOP on deck 1 keeps its own meaning (same note, another channel)",
+            listOf("mode 0 ${Deck.PAD_BEAT_LOOP}"),
+            send(0x90, 0x6D, 0x7F)
+        )
+        decoder.reset()
+        assertEquals("a reconnect reports the switch state again", listOf("mono true"), send(0x96, 0x6D, 0x7F))
+        assertTrue("nothing reached the unmapped log", unmapped.isEmpty())
     }
 
     @Test

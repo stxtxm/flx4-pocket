@@ -78,6 +78,8 @@ interface Flx4Listener {
     fun onPadMode(deck: Int, mode: Int) {}
     fun onPad(deck: Int, mode: Int, pad: Int, shift: Boolean, down: Boolean) {}
     fun onBrowse(delta: Int, shift: Boolean) {}
+    /** The FLX4's rear Android MONO/STEREO switch: true on MONO, false on STEREO. */
+    fun onMonoSwitch(mono: Boolean) {}
     /** Called for recognised-channel MIDI messages that the decoder does not map. */
     fun onUnmappedMessage(status: Int, data1: Int, data2: Int) {}
 }
@@ -107,6 +109,9 @@ class Flx4Decoder(private val listener: Flx4Listener) {
     private var data1 = -1
     private var inSysex = false
 
+    // Last state of the Android MONO/STEREO switch (-1 unknown, 0 STEREO, 1 MONO).
+    private var monoSwitch = -1
+
     /** Forgets everything heard so far: a reconnected controller reports its positions afresh. */
     fun reset() {
         msb.fill(-1)
@@ -119,6 +124,7 @@ class Flx4Decoder(private val listener: Flx4Listener) {
         status = 0
         data1 = -1
         inSysex = false
+        monoSwitch = -1
     }
 
     /** True when an MSB is waiting for its matching LSB. */
@@ -205,6 +211,15 @@ class Flx4Decoder(private val listener: Flx4Listener) {
                 MidiMap.NOTE_LOAD_B -> listener.onButton(1, Flx4Button.LOAD, down)
                 MidiMap.NOTE_SHIFT_LOAD_A -> listener.onButton(0, Flx4Button.SHIFT_LOAD, down)
                 MidiMap.NOTE_SHIFT_LOAD_B -> listener.onButton(1, Flx4Button.SHIFT_LOAD, down)
+                MidiMap.NOTE_ANDROID_MONO -> {
+                    // Velocity carries the switch state: 0x7F MONO, 0x00 STEREO. The keep-alive
+                    // may report it repeatedly: only real changes reach the app.
+                    val state = if (down) 1 else 0
+                    if (monoSwitch != state) {
+                        monoSwitch = state
+                        listener.onMonoSwitch(down)
+                    }
+                }
                 else -> listener.onUnmappedMessage(0x90 or channel, note, if (down) 0x7F else 0x00)
             }
             MidiMap.CH_FX, MidiMap.CH_FX_2 -> when (note) {

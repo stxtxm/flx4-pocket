@@ -274,10 +274,21 @@ class AudioEngine(context: Context) {
     /** Peak level of a deck before its fader (after trim, EQ and filter), for the channel meters. */
     fun level(deck: Int): Float = levels[deck]
 
-    fun setMasterDeck(index: Int) {
-        masterDeckIndex = index.coerceIn(0, 1)
-        masterOpsSeen = decks[masterDeckIndex].manualOps
-        decks[masterDeckIndex].releaseSync()
+    /**
+     * Serialises every master-role decision (MIDI/UI calls and the audio thread's handover) so
+     * the index and [masterOpsSeen] always change together: the audio thread can never mistake
+     * a fresh index for a touched master and undo a SYNC/MASTER press.
+     */
+    private val masterLock = Any()
+
+    fun setMasterDeck(index: Int) = synchronized(masterLock) {
+        setMasterDeckLocked(index.coerceIn(0, 1))
+    }
+
+    private fun setMasterDeckLocked(index: Int) {
+        masterDeckIndex = index
+        masterOpsSeen = decks[index].manualOps.get()
+        decks[index].releaseSync()
     }
 
     /** Master deck's [Deck.manualOps] count when the master role was last settled. */
@@ -285,22 +296,38 @@ class AudioEngine(context: Context) {
     private var masterOpsSeen = 0L
 
     /**
-     * A DJ who takes hold of the sync master (play/pause, cue, seek, hot cue, beat jump, memory
-     * cue, jog, scratch, nudge) hands the reference to the deck that keeps playing, as Pioneer
-     * players do. The playing deck keeps its speed and position; the deck in the hand follows.
+     * Settles the master role once per block under [masterLock]: hands it over if the DJ took
+     * hold of the master (play/pause, cue, seek, hot cue, beat jump, memory cue, jog, scratch,
+     * nudge, or the master reaching the end of its track), then moves it to a deck playing on
+     * its own. Returns the master index to use for this block.
+     */
+    private fun settleMaster(): Int = synchronized(masterLock) {
+        handOverTouchedMaster()
+        if (!decks[masterDeckIndex].playing && decks[1 - masterDeckIndex].playing &&
+            !decks[1 - masterDeckIndex].syncEnabled
+        ) setMasterDeckLocked(1 - masterDeckIndex)
+        masterDeckIndex
+    }
+
+    /**
+     * A DJ who takes hold of the sync master hands the reference to the deck that keeps playing,
+     * as Pioneer players do. The playing deck keeps its speed and position; the deck in the hand
+     * follows. Runs under [masterLock].
      */
     private fun handOverTouchedMaster() {
         val master = decks[masterDeckIndex]
         val follower = decks[1 - masterDeckIndex]
-        val touched = master.manualOps != masterOpsSeen
-        masterOpsSeen = master.manualOps
+        val ops = master.manualOps.get()
+        val touched = ops != masterOpsSeen
+        masterOpsSeen = ops
         if (!touched || !follower.syncEnabled || !follower.playing) return
         if (!master.playing) {
-            // The master was paused/stopped while the follower stays on air: release the follower
-            // at its exact playing BPM without secretly leaving Beat Sync armed on the stopped deck.
+            // The master was paused/stopped or reached the end of its track while the follower
+            // stays on air: release the follower at its exact playing BPM without secretly
+            // leaving Beat Sync armed on the stopped deck.
             follower.releaseSync()
             masterDeckIndex = 1 - masterDeckIndex
-            masterOpsSeen = decks[masterDeckIndex].manualOps
+            masterOpsSeen = decks[masterDeckIndex].manualOps.get()
             return
         }
         // Follow before release: the playing deck still carries its sync factor, so the hand
@@ -308,8 +335,12 @@ class AudioEngine(context: Context) {
         if (!master.followSync(follower)) return
         follower.releaseSync()
         masterDeckIndex = 1 - masterDeckIndex
-        masterOpsSeen = decks[masterDeckIndex].manualOps
+        masterOpsSeen = decks[masterDeckIndex].manualOps.get()
     }
+
+    /** Test hooks: one mixer block without an audio device, and its output samples. */
+    internal fun mixForTest(frames: Int, channels: Int, split: Boolean) = mixOneBlock(frames, channels, split)
+    internal fun outputAt(index: Int): Float = mixOutput[index]
 
     /** Routes the mix to [target], or to the system default output when null. */
     @Synchronized
@@ -779,12 +810,9 @@ class AudioEngine(context: Context) {
             deckB.bassScale = 1f
         }
         val blockStartNs = System.nanoTime()
-        handOverTouchedMaster()
-        if (!decks[masterDeckIndex].playing && decks[1 - masterDeckIndex].playing &&
-            !decks[1 - masterDeckIndex].syncEnabled
-        ) setMasterDeck(1 - masterDeckIndex)
+        val masterIndex = settleMaster()
 
-        if (masterDeckIndex == 0) {
+        if (masterIndex == 0) {
             deckB.render(frames, bL, bR, if (deckB.syncEnabled) deckA else null)
             deckA.render(frames, aL, aR, null)
         } else {
@@ -830,7 +858,7 @@ class AudioEngine(context: Context) {
             aR[i] += bR[i]
         }
         if (target == FX_MASTER) {
-            val master = decks[masterDeckIndex]
+            val master = decks[masterIndex]
             beatFx.process(aL, aR, frames, master.effectiveBpm(), master.beatPosition())
         }
 

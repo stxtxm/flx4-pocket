@@ -795,6 +795,31 @@ class MainActivityTest {
     }
 
     @Test
+    fun `the FLX4 MONO switch drives split cue and unplugging undoes it`() {
+        val activity = launch().get()
+        val engine = activity.engine
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("flx4-preferences", 0)
+        assertFalse(engine.splitCue)
+        activity.onMidiStatus("DDJ-FLX4 MIDI 1")
+        activity.onMonoSwitch(true)
+        assertTrue("MONO turns the 2-channel split cue on", engine.splitCue)
+        assertTrue("and is remembered", prefs.getBoolean("phones_over_2", false))
+        refresh(activity)
+        assertTrue(
+            "the status line shows split cue",
+            activity.findViewById<TextView>(R.id.status).text.toString().contains("split cue")
+        )
+        activity.onMonoSwitch(false)
+        assertFalse("STEREO turns it back off", engine.splitCue)
+        assertFalse(prefs.getBoolean("phones_over_2", true))
+        activity.onMonoSwitch(true)
+        assertTrue(engine.splitCue)
+        activity.onMidiStatus(null)
+        assertFalse("unplugging undoes a split cue turned on by the switch", engine.splitCue)
+        assertFalse(prefs.getBoolean("phones_over_2", true))
+    }
+
+    @Test
     fun `pausing the sync master frees the playing follower instead of arming sync on the stopped deck`() {
         val activity = launch().get()
         val engine = activity.engine

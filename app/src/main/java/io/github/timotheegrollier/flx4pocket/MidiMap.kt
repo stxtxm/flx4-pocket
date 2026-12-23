@@ -78,6 +78,13 @@ object MidiMap {
     const val NOTE_SHIFT_LOAD_B = 0x7A
     const val NOTE_MASTER_CUE = 0x63
 
+    /**
+     * Rear Android MONO/STEREO switch (channel 7, note 109 in the official MIDI list).
+     * Velocity 0x7F = MONO, 0x00 = STEREO. Same note number as BEAT LOOP on decks 1/2,
+     * but on the mixer channel and with the state as velocity.
+     */
+    const val NOTE_ANDROID_MONO = 0x6D
+
     // Beat FX notes (channel 4; ON/OFF and CH2 select also arrive on channel 5).
     const val NOTE_FX_CH1 = 0x10
     const val NOTE_FX_CH2 = 0x11

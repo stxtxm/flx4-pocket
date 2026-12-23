@@ -1,5 +1,6 @@
 package io.github.timotheegrollier.flx4pocket
 
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -116,19 +117,18 @@ class Deck(val index: Int) {
     @Volatile
     var nudge: Double = 0.0
         set(value) {
-            if (value != 0.0 && field != value) manualOps++
+            if (value != 0.0 && field != value) manualOps.incrementAndGet()
             field = value
         }
 
     /**
-     * Counts the DJ's manual moves of this deck: play/pause, cue, seek, hot cue, beat jump,
-     * memory cue, jog, scratch, nudge. The mixer uses it to hand the sync master role to the
-     * deck that keeps playing, as Pioneer players do, so touching the master never drags the
-     * synced deck.
+     * Counts changes to this deck's transport and playhead that the mixer must notice: the DJ's
+     * play/pause, cue, seek, hot cue, beat jump, memory cue, jog, scratch and nudge, plus the
+     * track reaching its natural end. The mixer uses it to hand the sync master role to the deck
+     * that keeps playing, as Pioneer players do, so touching the master never drags the synced
+     * deck. Atomic: the nudge setter, deck methods and the audio thread all reach it unlocked.
      */
-    @Volatile
-    internal var manualOps: Long = 0L
-        private set
+    internal val manualOps = AtomicLong()
 
     @Volatile
     var cuePointSec: Double = 0.0
@@ -330,7 +330,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun togglePlay() {
         if (source == null) return
-        manualOps++
+        manualOps.incrementAndGet()
         if (playing) {
             // PLAY while CUE is held: the deck keeps playing once CUE is released, as on CDJs.
             if (!cuePreview) playing = false
@@ -358,7 +358,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun playFromCue() {
         if (source == null) return
-        manualOps++
+        manualOps.incrementAndGet()
         cuePreview = false
         seekToInternal(cuePointSec)
         syncLaunchPending = syncEnabled
@@ -369,7 +369,7 @@ class Deck(val index: Int) {
 
     @Synchronized
     fun pause() {
-        manualOps++
+        manualOps.incrementAndGet()
         playing = false
         cuePreview = false
         syncLaunchPending = false
@@ -385,7 +385,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun cueDown() {
         if (source == null) return
-        manualOps++
+        manualOps.incrementAndGet()
         when {
             playing -> {
                 playing = false
@@ -411,7 +411,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun cueUp() {
         if (!cuePreview) return
-        manualOps++
+        manualOps.incrementAndGet()
         cuePreview = false
         playing = false
         syncLaunchPending = false
@@ -422,13 +422,13 @@ class Deck(val index: Int) {
 
     @Synchronized
     fun seekTo(seconds: Double) {
-        manualOps++
+        manualOps.incrementAndGet()
         seekToInternal(seconds)
     }
 
     @Synchronized
     fun seekBy(seconds: Double) {
-        manualOps++
+        manualOps.incrementAndGet()
         seekToInternal(positionSec + seconds)
     }
 
@@ -464,7 +464,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun bend(ticks: Int) {
         if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
-        manualOps++
+        manualOps.incrementAndGet()
         if (playing) {
             // About 1 ms of travel per tick at 128 frames, half of it within 20 ms; the time
             // constant keeps that feel when the mixer's block size changes.
@@ -484,7 +484,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun search(ticks: Int) {
         if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
-        manualOps++
+        manualOps.incrementAndGet()
         if (!playing) {
             seekToInternal(positionSec + ticks * SEARCH_TICK_SECONDS)
             updatePausedSyncOffset()
@@ -496,7 +496,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun scratchBegin() {
         if (source == null || adjusting || scratching) return
-        manualOps++
+        manualOps.incrementAndGet()
         scratching = true
         scratchPending = 0.0
         scratchRate = 0.0
@@ -989,7 +989,7 @@ class Deck(val index: Int) {
         } ?: return
         calledMemory = cue
         cuePointSec = cue.inSec
-        manualOps++
+        manualOps.incrementAndGet()
         playing = false
         cuePreview = false
         seekToInternal(cue.inSec)
@@ -1085,7 +1085,7 @@ class Deck(val index: Int) {
     @Synchronized
     fun beatJump(beats: Double) {
         if (source == null) return
-        manualOps++
+        manualOps.incrementAndGet()
         var shift = beats * beatSeconds()
         if (loopActive) {
             // rekordbox's loop move: during a loop, the loop jumps with the deck.
@@ -1121,13 +1121,13 @@ class Deck(val index: Int) {
                     existing == null -> hotCues = hotCues.copyOf().also { it[pad] = snap(positionSec) }
                     // Quantize, as in rekordbox: a playing deck jumps at once but stays as far into its beat.
                     quantize && playing && grid.valid -> {
-                        manualOps++
+                        manualOps.incrementAndGet()
                         val beat = grid.secondsPerBeat()
                         val target = existing + BeatGrid.phaseError(phase(), grid.phase(existing)) * beat
                         seekToInternal(if (target < 0.0) target + beat else target)
                     }
                     else -> {
-                        manualOps++
+                        manualOps.incrementAndGet()
                         seekToInternal(existing)
                     }
                 }
@@ -1386,6 +1386,7 @@ class Deck(val index: Int) {
                     misses = 0
                     if (durationFrames > 0.0 && cursor > durationFrames - rate) {
                         playing = false // metadata duration was longer than the audio
+                        manualOps.incrementAndGet()
                     } else {
                         src.seek((cursor / rate - if (step < 0) 2.0 else 0.0).coerceAtLeast(0.0))
                     }
@@ -1431,6 +1432,7 @@ class Deck(val index: Int) {
                 cursor = durationFrames
                 if (!scratching) {
                     playing = false
+                    manualOps.incrementAndGet() // end of track: a transport change the sync handover must see
                     java.util.Arrays.fill(outL, i, frames, 0f)
                     java.util.Arrays.fill(outR, i, frames, 0f)
                     break

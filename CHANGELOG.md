@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.11.1
+
+### Fixed
+
+- **FLX4 pre-cue (headphones) on Android:** the app now decodes the controller's
+  rear **Android MONO/STEREO** switch (official MIDI list: Note `0x6D` on channel 7,
+  velocity `0x7F` = MONO, `0x00` = STEREO). Switching to MONO automatically turns
+  **Headphones over 2 channels** on (split cue: master mono left, pre-cue mono right
+  over the two channels Android phones deliver to the FLX4, fixing the silent
+  headphones on Pixel 9 family devices), persists it and reports the switch state in
+  the MIDI diagnostics. STEREO turns split cue back off; unplugging the FLX4 undoes a
+  split cue that the switch itself enabled. The manual AUDIO checkbox remains for a
+  switch already set before plugging in. Added unit tests for decoding the switch
+  (deduplicated and reset on reconnect), pre-fader PFL / CUE preview routing in split
+  mode and the automatic switch handling on the activity.
+- **Beat Sync master role race:** every master-role change (`setMasterDeck`, handover
+  when touching the master, automatic switch to a solo playing deck) is now serialised
+  under one engine lock and `Deck.manualOps` is an `AtomicLong`. The audio thread can
+  no longer see a freshly written master index before its touch counter and undo a
+  SYNC or long-press MASTER press (or hand the role the wrong way).
+- **Beat Sync at the natural end of the master track:** when the master reaches the
+  end of its track, the playing synced follower now becomes master and is released
+  at its exact playing BPM instead of staying stuck synced to a stopped deck at a
+  frozen tempo.
+
 ## 0.11.0
 
 ### Fixed

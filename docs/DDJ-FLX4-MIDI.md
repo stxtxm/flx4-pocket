@@ -85,10 +85,12 @@ if a mode-button message was missed.
 | LOAD 1 / 2 | Note | `0x46` / `0x47` | Load the selected track and close the library; with the library closed, open it for that deck instead. Pressed twice: instant doubles (the other deck's track, at its place and speed) | yes |
 | SHIFT + LOAD 1 | Note | `0x68` | Library sorted by BPM, on the master deck's tempo (rekordbox for Android: related tracks) | yes |
 | SHIFT + LOAD 2 | Note | `0x7A` | Open / close the library (rekordbox for Android: browse window) | yes |
+| Android MONO/STEREO switch | Note | `0x6D` (velocity: `0x7F` = MONO, `0x00` = STEREO) | Switch state only (deduplicated; same note number as BEAT LOOP on decks 1/2, but on channel 7). MONO turns **Headphones over 2 channels** on (master mono left, cue mono right), STEREO turns it off; remembered, and undone on disconnect when the switch turned it on | yes |
 
 The headphone controls act on the app's headphone bus, which is only audible
 on a four-channel USB output or with "Headphones over 2 channels" (the FLX4's
-rear switch on MONO): see `docs/ANDROID-LIMITS.md`, section 2.
+rear switch on MONO): see `docs/ANDROID-LIMITS.md`, section 2. The MONO/STEREO
+switch itself is decoded on this channel.
 
 ## Beat FX (channel 5; ON/OFF and CH2 select also on channel 6)
 

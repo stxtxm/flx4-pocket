@@ -205,6 +205,11 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private var fxMasterSwitch = false
     private var fxBeatIndex = 2 // 1/2 beat
     private var midiName: String? = null
+    /** Last Android MONO/STEREO switch state reported by the FLX4, null until it is heard. */
+    @Volatile
+    private var monoSwitch: Boolean? = null
+    /** True while splitCue was switched on by the FLX4's MONO switch, so unplugging can undo it. */
+    private var splitCueFromSwitch = false
     private var frame = 0
     private var lastBackPress = 0L
     private var resumed = false
@@ -958,10 +963,42 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         tempoFaders.fill(Double.NaN)
         rawTempoFaders.fill(Float.NaN)
         if (name != null) {
+            monoSwitch = null
+            splitCueFromSwitch = false
             lastMidiEvent = "$name connecté"
             toast("$name connected")
         } else {
+            // A split cue turned on by the FLX4's MONO switch only makes sense with the FLX4:
+            // unplugging goes back to the normal stereo output instead of a mono-left master.
+            val undoAutoSplit = monoSwitch == true && splitCueFromSwitch
+            monoSwitch = null
+            splitCueFromSwitch = false
+            if (undoAutoSplit && engine.splitCue) {
+                engine.splitCue = false
+                preferences.edit().putBoolean(PREF_SPLIT, false).apply()
+            }
             lastMidiEvent = "Contrôleur déconnecté"
+        }
+    }
+
+    override fun onMonoSwitch(mono: Boolean) {
+        lastMidiEvent = "FLX4 switch ${if (mono) "MONO" else "STEREO"}"
+        onMain {
+            monoSwitch = mono
+            if (engine.splitCue != mono) {
+                // The FLX4 on MONO sends master and cue each in mono over the two channels every
+                // phone delivers: the app's split output matches it. On STEREO a split cue would
+                // play the headphones on the right speaker, so it goes off.
+                splitCueFromSwitch = mono
+                engine.splitCue = mono
+                preferences.edit().putBoolean(PREF_SPLIT, mono).apply()
+                toast(
+                    if (mono) "FLX4 sur MONO : pré-écoute casque activée (master à gauche, casque à droite)"
+                    else "FLX4 sur STEREO : pré-écoute 2 canaux désactivée"
+                )
+            } else if (!mono) {
+                splitCueFromSwitch = false
+            }
         }
     }
 
@@ -2066,7 +2103,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             setPadding(0, pad / 6, 0, pad / 3)
         }
         fun refreshMidiDiag() {
-            midiStatus.text = midiName?.let { "Connecté: $it" } ?: "Aucun contrôleur connecté"
+            val switch = when (monoSwitch) {
+                true -> " · switch Android: MONO"
+                false -> " · switch Android: STEREO"
+                null -> ""
+            }
+            midiStatus.text = (midiName?.let { "Connecté: $it" } ?: "Aucun contrôleur connecté") + switch
             midiLast.text = "Dernier MIDI: $lastMidiEvent"
         }
         refreshMidiDiag()
@@ -2092,7 +2134,12 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             setPadding(0, pad / 2, 0, pad / 2)
             setOnClickListener { showAudioSettings() }
         })
-        check("Headphones over 2 channels", PREF_SPLIT, false) { checked ->
+        check(
+            "Headphones over 2 channels (pilote automatiquement avec le switch FLX4 MONO)",
+            PREF_SPLIT,
+            false
+        ) { checked ->
+            splitCueFromSwitch = false
             engine.splitCue = checked
         }
 
@@ -2199,11 +2246,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         })
         content.addView(CheckBox(this).apply {
             text = "Headphones over 2 channels: master mono left, headphones mono right. " +
-                "With the FLX4: its rear switch on MONO (Android) first, when its headphones stay silent " +
-                "(the Pixel 9 family and other phones only send it 2 channels). Never with the switch on STEREO: " +
-                "the cue would play on the right speaker. Also for a splitter cable on the phone's jack."
+                "With the FLX4, set the rear Android switch to MONO: the app sees the switch and " +
+                "turns this on and off by itself (master mono left, cue mono right over the two channels " +
+                "every phone delivers). Never with the switch on STEREO: the cue would play on the right " +
+                "speaker. Also for a splitter cable on the phone's jack."
             isChecked = engine.splitCue
             setOnCheckedChangeListener { _, checked ->
+                splitCueFromSwitch = false
                 engine.splitCue = checked
                 preferences.edit().putBoolean(PREF_SPLIT, checked).apply()
             }

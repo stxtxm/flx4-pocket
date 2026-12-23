@@ -64,21 +64,33 @@ What the app does:
 - On phones where the USB HAL only delivers stereo (the Pixel 9 family under Android 15),
   channels 3-4 never reach the controller and 4-channel streams add ~40-60 ms of downmixing delay.
   The app detects this and selects stereo directly; with the FLX4's rear MONO switch,
-  **Headphones over 2 channels** delivers both master and cue at minimal latency (~15-20 ms).
+  split cue delivers both master and cue at minimal latency (~15-20 ms).
 - **Headphones over 2 channels** (AUDIO menu) sends master mono on the left
   and headphones mono on the right instead, and reopens the output at once.
   The status line reads `split cue`. Use it with the FLX4's switch on MONO
   when its headphones stay silent, and with a splitter cable on a phone's own
   jack.
-- **Never tick it with the FLX4 switch on STEREO**: the headphone cue would
-  play on the right speaker. Set the switch with the FLX4 unplugged, then plug
-  it in and tick the box. The box is remembered: untick it before setting the
-  switch back to STEREO. (It starts unticked in 0.6.1: the Split cue box of
-  earlier versions, which did nothing on the FLX4, is not carried over.) Check once: deck 2's fader down, its CUE on;
-  deck 2 must be heard in the headphones only. That the FLX4 puts the master
+- **The app sees the rear Android MONO/STEREO switch.** The official DDJ-FLX4
+  MIDI message list gives it as Note `0x6D` on channel 7 (velocity `0x7F` =
+  MONO, `0x00` = STEREO). `Flx4Decoder` reports it to the app, which turns
+  **Headphones over 2 channels** on when the switch goes to MONO and off when
+  it goes to STEREO, persists the choice and shows the switch state in the
+  controller diagnostics. Unplugging the FLX4 undoes a split cue that the switch
+  itself turned on, so the phone returns to stereo. Pressing **PFL (headphones
+  CUE)** on the deck that is not on air lets you listen to it in the headphones
+  without the master speakers, even with its channel fader down (the cue bus is
+  pre-fader). Check once: deck 2's fader down, its CUE on; deck 2 must be heard
+  in the headphones only, never on the speakers. That the FLX4 puts the master
   on the left and the headphones on the right is what rekordbox's and djay's
   split outputs do, but AlphaTheta does not say it in so many words.
-- The app cannot see the switch, so it never picks the mono layout by itself.
+- **Never force the split layout with the FLX4 switch on STEREO**: the headphone
+  cue would play on the right speaker. The app turns it off automatically when
+  it hears the STEREO message. Because the controller may not report its switch
+  position on connect (only on a change), the manual box remains for a switch
+  already set before plugging in: set the switch with the FLX4 unplugged, plug
+  it in, and tick **Headphones over 2 channels** if it did not follow by itself.
+  (It starts unticked in 0.6.1: the Split cue box of earlier versions, which did
+  nothing on the FLX4, is not carried over.)
 
 Sources:
 

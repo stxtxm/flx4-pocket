@@ -6,10 +6,95 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.shadows.ShadowBuild
 
 @RunWith(RobolectricTestRunner::class)
 class AudioEngineTest {
+
+    private class ConstantSource(private val level: Float, override val durationSec: Double) : PcmSource {
+        override val sampleRate = 44100
+        override fun sampleFrame(frame: Double, out: FloatArray): Boolean {
+            if (frame < 0 || frame > durationSec * sampleRate) return false
+            out[0] = level
+            out[1] = level
+            return true
+        }
+        override fun hasFrame(frame: Double) = frame >= 0 && frame <= durationSec * sampleRate
+        override fun seek(seconds: Double) {}
+        override fun close() {}
+    }
+
+    @Test
+    fun `split cue sends master mono left and pre-fader cue mono right`() {
+        val engine = AudioEngine(RuntimeEnvironment.getApplication())
+        try {
+            val a = engine.decks[0]
+            val b = engine.decks[1]
+            a.load(ConstantSource(0.5f, 30.0), "A", "", 0.0)
+            b.load(ConstantSource(0.25f, 30.0), "B", "", 0.0)
+            engine.crossfader = 0f
+            engine.masterGain = 1f
+            engine.headphoneGain = 1f
+            engine.headphoneMix = 0f
+            a.volume = 1f
+            b.volume = 0f // channel fader down: only the CUE bus may hear B
+            a.cueEnabled = false
+            b.cueEnabled = true
+            a.togglePlay()
+
+            // Paused on its cue point: holding CUE previews B in the headphones only.
+            b.cueDown()
+            engine.mixForTest(64, 2, true)
+            val last = 63 * 2
+            assertEquals("master A mono on the left", 0.5f, engine.outputAt(last), 0.01f)
+            assertEquals("B cue preview mono on the right", 0.25f, engine.outputAt(last + 1), 0.01f)
+            b.cueUp()
+
+            // B plays with its fader down and PFL on: the pre-fader cue stays in the headphones.
+            b.togglePlay()
+            engine.mixForTest(64, 2, true)
+            assertEquals(0.5f, engine.outputAt(last), 0.01f)
+            assertEquals(0.25f, engine.outputAt(last + 1), 0.01f)
+
+            // PFL off: B leaves the cue bus, right is silent and nothing bleeds into master left.
+            b.cueEnabled = false
+            engine.mixForTest(64, 2, true)
+            assertEquals(0.5f, engine.outputAt(last), 0.01f)
+            assertEquals(0f, engine.outputAt(last + 1), 0f)
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
+    fun `the playing follower takes over when the sync master reaches the end of its track`() {
+        val engine = AudioEngine(RuntimeEnvironment.getApplication())
+        try {
+            val a = engine.decks[0]
+            val b = engine.decks[1]
+            a.load(ConstantSource(0.2f, 1.0), "short", "", 0.0)
+            b.load(ConstantSource(0.2f, 60.0), "long", "", 0.0)
+            a.setGrid(120.0, 0.0, 2.0)
+            b.setGrid(124.0, 0.0, 2.0)
+            a.togglePlay()
+            b.togglePlay()
+            engine.setMasterDeck(0)
+            assertTrue(b.engageSync(a))
+            assertEquals(120.0, b.effectiveBpm(), 1e-6)
+
+            var blocks = 0
+            while (a.playing && blocks++ < 2000) engine.mixForTest(64, 2, false)
+            assertFalse("the short master reached its end", a.playing)
+            engine.mixForTest(64, 2, false)
+            assertEquals("the playing follower becomes master", 1, engine.masterDeckIndex)
+            assertFalse("and is released from sync", b.syncEnabled)
+            assertTrue("and keeps playing", b.playing)
+            assertEquals("at the exact BPM it was playing", 120.0, b.effectiveBpm(), 1e-6)
+        } finally {
+            engine.close()
+        }
+    }
 
     @Test
     fun `detects Pixel 9 family to bypass broken multichannel USB HAL`() {

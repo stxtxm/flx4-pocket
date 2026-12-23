@@ -11,10 +11,10 @@ All tests run on the JVM; no device or emulator is needed.
 
 | Test class | Covers |
 | --- | --- |
-| `Flx4DecoderTest` | The FLX4 address table: every mapped button, knob, jog mode and pad range, running status, 14-bit pairs per deck, relative encoders, repeated positions reported once |
+| `Flx4DecoderTest` | The FLX4 address table: every mapped button, knob, jog mode and pad range, running status, 14-bit pairs per deck, relative encoders, repeated positions reported once, Android MONO/STEREO switch deduplicated and reset on reconnect |
 | `DeckTest` | Play, tempo ranges, end of track, CDJ cue, beat and manual loops, halve/double, loops that keep the beat (late OUT, early 4 BEAT, 1/4-beat loops, halving under the playhead), the loop length reported exactly on any grid, a loop asked for before the first beat, a jump past a loop leaving it, click-free loop seams (also with KEY, which must restart at the loop start at once), loop point adjust with the jog, memory cues (a call waits on the cue), instant doubles, hot cues (with quantize they keep the place in the beat), beat jump (during a loop it moves the loop), slip roll, pad FX, scratch, bend, sync (tempo matching; immediate live SYNC along shortest phase path; quantized PLAY waiting cleanly for master's beat while following mid-wait tempo changes and 3 ms post-beat kick tolerance; parked master alignment; jog bend & scratch drag phase calibration staying locked without pullback and holding across master tempo moves while fresh SYNC resets; paused jog kick placement before PLAY; `alignGridToKick` full-track scan ignoring intro-only offbeat bass; loop quantization; half and double tempo 80 BPM vs 160; SYNC off keeping tempo), TAP preserving manual grids over background analysis, keylock pitch and tempo, time and pitch at 48 kHz output, click-free jumps, Smart CFX |
 | `BpmAnalyzerTest`, `BeatGridTest` | Multi-band kick-crest grid precision (`|grid6`): click tracks, non-integer tempo over five minutes, 174 not read as 87, 80 stays 80, 142 BPM rolling-rumble techno not halved to 71, preview octave locking, silent/kickless 50 s intro + mid breakdown holding < 2.5 ms alignment through 5 min, house with -16 ms pre-shifted claps & offbeat open hats, tech-house with thick offbeat 75 Hz bass, soft-attack pitch-drop and transient-click kicks anchored within 2.5–3 ms; beat phase math |
-| `AudioEngineTest` | Pixel 9 family USB detection, null-safe device classification, AAudio candidate scoring (LOW_LATENCY, EXCLUSIVE, burst and buffer size ranking) |
+| `AudioEngineTest` | Pixel 9 family USB detection, null-safe device classification, AAudio candidate scoring (LOW_LATENCY, EXCLUSIVE, burst and buffer size ranking), split cue routing (master mono left, pre-fader PFL/cue preview mono right), natural end of the sync master handing the role to the playing follower at its exact BPM |
 | `RecorderTest` | The WAV header and the 24-bit samples read back, a recording continuing in a second file at the size limit, a write error stopping it with its reason |
 | `TrackBufferTest` | Whole-track buffer: decoded frames read back, undecoded ones wait, capacity |
 | `FxTest` | Bypass when off, echo timing and tail, trans gating, stability of every effect |
@@ -24,7 +24,7 @@ All tests run on the JVM; no device or emulator is needed.
 | `WaveformTest` | Resolution, band separation, overflow, cache-file round trip |
 | `PcmRingTest` | Interpolation accuracy at 5 and 15 kHz, whole frames read sample for sample, seek reset, eviction over many capacities, decoder throttling |
 | `DspTest` | Biquads, mixer curves, EQ range, master limiter, soft clip, meters in decibels, the FLX4 level LED bands (-24 / -12 / -6 / -3 / 0 dBFS) |
-| `MainActivityTest` (Robolectric) | The real layouts inflate, the activity runs its lifecycle, touch controls and controller events reach the engine, an empty deck opens the library for itself, waveforms cannot grab a track while the library is open, panels fold away (the library still opens, the choice is remembered), the screen restacking when held upright on the same activity and engine and coming back, the padding for a camera cutout and rounded corners, the tempo column of the track list, REC, a channel meter reading before the fader and the crossfader, the playing deck taking the sync master role, tempo fader soft takeover, load lock, KEY, the controller browsing folders then tracks, playlists (order, kept across launches), BPM sort, resizing the waveforms by dragging |
+| `MainActivityTest` (Robolectric) | The real layouts inflate, the activity runs its lifecycle, touch controls and controller events reach the engine, an empty deck opens the library for itself, waveforms cannot grab a track while the library is open, panels fold away (the library still opens, the choice is remembered), the screen restacking when held upright on the same activity and engine and coming back, the padding for a camera cutout and rounded corners, the tempo column of the track list, REC, a channel meter reading before the fader and the crossfader, the playing deck taking the sync master role, tempo fader soft takeover, load lock, KEY, the controller browsing folders then tracks, playlists (order, kept across launches), BPM sort, resizing the waveforms by dragging, FLX4 MONO/STEREO switch automatically driving split cue and undo on disconnect |
 
 `MainActivityTest` also writes pictures of the real screen to
 `app/build/screenshots/`: `main.png` (the mixing screen with two synthetic
@@ -137,12 +137,17 @@ USB audio
 30. With the FLX4 connected, the status line shows its name. Note whether it
     says `master 1-2 + phones 3-4`, `stereo` or `split cue`.
 31. In four-channel mode: master on the MASTER outputs, cue on PHONES, mix and
-    level knobs working. If the headphones stay silent: unplug, set the
-    FLX4's rear Android MONO/STEREO switch to MONO, replug, tick Headphones
-    over 2 channels in AUDIO. Then deck 2's fader down and its CUE on: deck 2
-    is heard in the headphones only, never on the speakers (if it is, untick
-    at once and report it). Note whether the FLX4 entry of the AUDIO list says
-    "USB, stereo" or "USB, master + headphones" with the switch on MONO.
+    level knobs working. If the headphones stay silent: set the FLX4's rear
+    Android MONO/STEREO switch to MONO while connected. The app should hear the
+    switch (toast "pré-écoute casque activée", status `split cue`, Headphones
+    over 2 channels ticked in AUDIO) and deck 2's fader down with its CUE on
+    must be heard in the headphones only, never on the speakers (pre-fader
+    PFL). Toggle the switch back to STEREO: the app turns split cue off again
+    (if it does not, unplug, set the switch, replug, and tick Headphones over
+    2 channels manually; report it). Unplugging while the switch drove split
+    cue returns the phone output to stereo. Note whether the FLX4 entry of the
+    AUDIO list says "USB, stereo" or "USB, master + headphones" with the
+    switch on MONO.
 31b. Channel level meters: a track at TRIM centre lights orange (FLX4) and
     amber (screen) on its loudest parts, red only when pushed; a deck with its
     fader down or closed on the crossfader still shows its level.
