@@ -324,7 +324,7 @@ object TrackAnalyzer {
                 target.add(stereo, frames)
             }
             if (!gridDone) {
-                val energy = onsets ?: BpmAnalyzer.Onsets(sampleRate).also { onsets = it }
+                val energy = onsets ?: BpmAnalyzer.Onsets(sampleRate, durationSec).also { onsets = it }
                 energy.add(stereo, frames)
                 // A first grid after a minute, so the deck can sync while the rest decodes.
                 if (!previewed && energy.seconds >= PREVIEW_SECONDS) {

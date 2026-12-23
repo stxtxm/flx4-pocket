@@ -97,6 +97,43 @@ class AudioEngineTest {
     }
 
     @Test
+    fun `touching a deck never changes the sync master, stopping it hands over`() {
+        val engine = AudioEngine(RuntimeEnvironment.getApplication())
+        try {
+            val a = engine.decks[0]
+            val b = engine.decks[1]
+            a.load(ConstantSource(0.2f, 600.0), "A", "", 0.0)
+            b.load(ConstantSource(0.2f, 600.0), "B", "", 0.0)
+            a.setGrid(120.0, 0.0, 2.0)
+            b.setGrid(124.0, 0.0, 2.0)
+            a.togglePlay()
+            b.togglePlay()
+            engine.setMasterDeck(0)
+            assertTrue(b.engageSync(a))
+            engine.mixForTest(64, 2, false)
+            val playing = b.effectiveBpm()
+
+            a.bend(5) // the DJ pushes the master: the pair is not disturbed
+            engine.mixForTest(64, 2, false)
+            assertEquals("the master stays", 0, engine.masterDeckIndex)
+            assertTrue("the follower stays synced", b.syncEnabled)
+
+            b.bend(5) // and the follower
+            engine.mixForTest(64, 2, false)
+            assertEquals("still the master", 0, engine.masterDeckIndex)
+            assertTrue("still synced", b.syncEnabled)
+
+            a.pause()
+            engine.mixForTest(64, 2, false)
+            assertEquals("the playing deck takes the role", 1, engine.masterDeckIndex)
+            assertFalse("and is released", b.syncEnabled)
+            assertEquals("at the BPM it was playing", playing, b.effectiveBpm(), 1e-3)
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
     fun `detects Pixel 9 family to bypass broken multichannel USB HAL`() {
         ShadowBuild.setModel("Pixel 9a")
         ShadowBuild.setDevice("tegu")

@@ -1,19 +1,25 @@
-# FLX4 Pocket 0.11.1
+# FLX4 Pocket 0.11.2
 
 ## Fixed
 
-- **FLX4 pre-cue (headphones) on Android:** the app now reads the rear **Android
-  MONO/STEREO** switch over MIDI (Note `0x6D`, channel 7). On **MONO** it
-  automatically enables **Headphones over 2 channels** (split cue: master mono left,
-  pre-cue mono right on the two channels phones deliver to the FLX4), so the track
-  that is not on air can be heard in the headphones even with its fader down (pre-fader
-  PFL), including on Pixel 9 family phones where USB channels 3-4 stay silent. STEREO
-  turns split cue back off; unplugging undoes a split cue enabled by the switch. The
-  switch state shows in the MIDI diagnostics and the manual AUDIO checkbox still works
-  if the controller does not report its switch position on connect.
-- **Beat Sync master role reliability:** master changes are now atomic with the
-  touch counter (`AtomicLong`), so an audio-thread handover can no longer undo a SYNC
-  press or a long-press MASTER and swap roles unexpectedly.
-- **Beat Sync end of track:** when the master reaches the end of its track, the
-  playing synced deck takes over as master and is released at the exact BPM it was
-  playing instead of staying synced to a stopped deck with a frozen tempo.
+- **Freeze during a long set (heard as a roll stuck at 1/16 or 1/32):** the
+  real-time AAudio callback now only renders audio. All AAudio queries and the
+  buffer resizing moved to a control thread (`flx4-aaudio-stats`) that polls the
+  stream five times a second, and the per-block JNI stats call left the
+  callback, so the audio thread can no longer wait on the HAL or on a lock.
+- **Memory pressure in long sets:** the whole-track buffer is stored in small
+  chunks allocated as decoding progresses, instead of one giant array per deck,
+  and it is capped at a fifth of the heap per deck. No huge GC pause from the
+  buffer allocation, and a deck that cannot buffer keeps streaming.
+- **Track analysis no longer competes with the mixer:** one dedicated
+  `track-analysis` thread at the lowest priority, with pre-sized onset arrays
+  and no array copies when estimating.
+- **PLAY starts at once:** a synced deck used to wait silently up to one beat
+  for the master's beat. It now lands on it from silence and plays immediately,
+  exactly like SHIFT + PLAY.
+- **Beat Sync:** touching a deck (jog, cue, seek, play/pause) no longer hands the
+  master role over and never disturbs the other deck. Stopping the master hands
+  it to the deck that keeps playing, released at its exact BPM.
+- **Stuck roll / pad FX:** a roll or pad FX ends when another pad is pressed or
+  the deck is cued or paused, so a lost USB note-off cannot leave a short loop
+  running.

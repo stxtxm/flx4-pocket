@@ -183,10 +183,10 @@ class AudioEngine(context: Context) {
     private var lastGainA = 0f
     private var lastGainB = 0f
     private val aaudioStats = IntArray(4)
-    private var aaudioStatBlocks = 0L
     private var cachedDirectBuffer: ByteBuffer? = null
     private var floatView: FloatBuffer? = null
     private var shortView: ShortBuffer? = null
+    private var statsThread: Thread? = null
 
     @Volatile
     private var running = false
@@ -276,8 +276,7 @@ class AudioEngine(context: Context) {
 
     /**
      * Serialises every master-role decision (MIDI/UI calls and the audio thread's handover) so
-     * the index and [masterOpsSeen] always change together: the audio thread can never mistake
-     * a fresh index for a touched master and undo a SYNC/MASTER press.
+     * the index always changes under one lock.
      */
     private val masterLock = Any()
 
@@ -287,55 +286,29 @@ class AudioEngine(context: Context) {
 
     private fun setMasterDeckLocked(index: Int) {
         masterDeckIndex = index
-        masterOpsSeen = decks[index].manualOps.get()
+        masterWasPlaying = decks[index].playing
         decks[index].releaseSync()
     }
 
-    /** Master deck's [Deck.manualOps] count when the master role was last settled. */
-    @Volatile
-    private var masterOpsSeen = 0L
+    /** Whether the master was playing since it took the role: a parked master stays the reference. */
+    private var masterWasPlaying = false
 
     /**
-     * Settles the master role once per block under [masterLock]: hands it over if the DJ took
-     * hold of the master (play/pause, cue, seek, hot cue, beat jump, memory cue, jog, scratch,
-     * nudge, or the master reaching the end of its track), then moves it to a deck playing on
-     * its own. Returns the master index to use for this block.
+     * Settles the master role once per block under [masterLock]. Touching a deck never moves the
+     * role, so the track that keeps playing is never disturbed. When the master stops while the
+     * other deck plays, that deck takes the role and its sync is released, keeping its exact
+     * playing BPM. A master that was already stopped when the pair was armed (SYNC on either
+     * deck, in either start order) stays the reference until it plays.
      */
     private fun settleMaster(): Int = synchronized(masterLock) {
-        handOverTouchedMaster()
-        if (!decks[masterDeckIndex].playing && decks[1 - masterDeckIndex].playing &&
-            !decks[1 - masterDeckIndex].syncEnabled
-        ) setMasterDeckLocked(1 - masterDeckIndex)
-        masterDeckIndex
-    }
-
-    /**
-     * A DJ who takes hold of the sync master hands the reference to the deck that keeps playing,
-     * as Pioneer players do. The playing deck keeps its speed and position; the deck in the hand
-     * follows. Runs under [masterLock].
-     */
-    private fun handOverTouchedMaster() {
         val master = decks[masterDeckIndex]
-        val follower = decks[1 - masterDeckIndex]
-        val ops = master.manualOps.get()
-        val touched = ops != masterOpsSeen
-        masterOpsSeen = ops
-        if (!touched || !follower.syncEnabled || !follower.playing) return
-        if (!master.playing) {
-            // The master was paused/stopped or reached the end of its track while the follower
-            // stays on air: release the follower at its exact playing BPM without secretly
-            // leaving Beat Sync armed on the stopped deck.
-            follower.releaseSync()
-            masterDeckIndex = 1 - masterDeckIndex
-            masterOpsSeen = decks[masterDeckIndex].manualOps.get()
-            return
+        val other = decks[1 - masterDeckIndex]
+        if (master.playing) {
+            masterWasPlaying = true
+        } else if (other.playing && (!other.syncEnabled || masterWasPlaying)) {
+            setMasterDeckLocked(1 - masterDeckIndex)
         }
-        // Follow before release: the playing deck still carries its sync factor, so the hand
-        // over deck locks onto the speed it is playing at now.
-        if (!master.followSync(follower)) return
-        follower.releaseSync()
-        masterDeckIndex = 1 - masterDeckIndex
-        masterOpsSeen = decks[masterDeckIndex].manualOps.get()
+        masterDeckIndex
     }
 
     /** Test hooks: one mixer block without an audio device, and its output samples. */
@@ -529,6 +502,10 @@ class AudioEngine(context: Context) {
             running = false
             return false
         }
+        statsThread = Thread({ pollAAudioStats(sink) }, "flx4-aaudio-stats").apply {
+            isDaemon = true
+            start()
+        }
         Log.i(
             TAG,
             "AAudio active: ${chosen.sampleRate} Hz, ${chosen.channels} ch, float=${chosen.isFloat}, " +
@@ -601,7 +578,6 @@ class AudioEngine(context: Context) {
         lastGainA = 0f
         lastGainB = 0f
         recStagingFrames = 0
-        aaudioStatBlocks = 0L
         dropouts = 0
         latencyMs = 0
     }
@@ -743,6 +719,10 @@ class AudioEngine(context: Context) {
 
     private fun stopOutput() {
         running = false
+        statsThread?.let {
+            it.interrupt()
+            statsThread = null
+        }
         aaudio?.let { sink ->
             aaudio = null
             sink.close()
@@ -784,9 +764,22 @@ class AudioEngine(context: Context) {
             }
             done += chunk
         }
+        // Nothing else here: the AAudio stats are read by [pollAAudioStats] on its
+        // own thread. A JNI call or a lock on this thread is heard as a glitch.
+    }
 
-        if ((++aaudioStatBlocks and 7L) == 0L) {
-            val sink = aaudio ?: return
+    /**
+     * Reads the AAudio stream's stats a few times a second off the audio thread: dropouts,
+     * measured latency and the buffer resize that follows them are not real-time safe.
+     */
+    private fun pollAAudioStats(sink: AAudioOutput) {
+        while (true) {
+            try {
+                Thread.sleep(200)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (!running || aaudio !== sink) return
             if (sink.pollStats(decks[0].playing || decks[1].playing, aaudioStats)) {
                 dropouts = aaudioStats[1]
                 val ms = aaudioStats[2]

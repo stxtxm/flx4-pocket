@@ -170,15 +170,18 @@ struct StreamCtx {
     uint8_t playing = 0;
     uint8_t closing = 0;
 
-    int64_t callbacks = 0;
+    // Written by the real-time callback, read by the control thread polling stats.
+    int32_t callbacks = 0;
+    // Control thread only, in nativePollStats.
+    int32_t lastCallbacks = 0;
     int32_t lastXRun = 0;
     int32_t xRunAtStart = 0;
-    int32_t calmBlocks = 0;
-    bool shrunk = false;
+    int64_t calmFrames = 0;
+    bool polled = false;
 };
 
 static aaudio_data_callback_result_t onData(
-    AAudioStream* stream,
+    AAudioStream* /*stream*/,
     void* userData,
     void* audioData,
     int32_t numFrames
@@ -212,64 +215,9 @@ static aaudio_data_callback_result_t onData(
         offset += chunk;
     }
 
-    ctx->callbacks++;
-    if (ctx->callbacks == 8) {
-        int32_t actualBuf = gApi.getBufferSizeInFrames(stream);
-        if (actualBuf > ctx->floorFrames) {
-            aaudio_result_t set = gApi.setBufferSizeInFrames(stream, ctx->floorFrames);
-            if (set > 0) __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
-        }
-        ctx->xRunAtStart = gApi.getXRunCount(stream);
-        ctx->lastXRun = ctx->xRunAtStart;
-    } else if (ctx->callbacks > 8 && (ctx->callbacks & 7) == 0) {
-        int32_t xrun = gApi.getXRunCount(stream);
-        if (xrun > ctx->lastXRun) {
-            ctx->lastXRun = xrun;
-            __atomic_store_n(&ctx->dropouts, xrun - ctx->xRunAtStart, __ATOMIC_RELAXED);
-            ctx->calmBlocks = 0;
-            int32_t cur = __atomic_load_n(&ctx->curBufferFrames, __ATOMIC_RELAXED);
-            if (cur < ctx->maxTargetFrames) {
-                int32_t grown = minVal(ctx->maxTargetFrames, cur + ctx->burstFrames);
-                aaudio_result_t set = gApi.setBufferSizeInFrames(stream, grown);
-                if (set > 0) {
-                    __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
-                    cur = set;
-                }
-            }
-            // A size that underran is needed: the calm shrink stays at or above it, so the
-            // buffer cannot drop back and glitch again every calm period.
-            ctx->floorFrames = maxVal(ctx->floorFrames, cur);
-            ctx->shrunk = false;
-        } else {
-            ctx->calmBlocks += 8;
-            bool isPlaying = __atomic_load_n(&ctx->playing, __ATOMIC_RELAXED) != 0;
-            int64_t thresholdFrames = static_cast<int64_t>(ctx->sampleRate) * (isPlaying ? 30 : 10);
-            int32_t cur = __atomic_load_n(&ctx->curBufferFrames, __ATOMIC_RELAXED);
-            if (cur > ctx->floorFrames &&
-                static_cast<int64_t>(ctx->calmBlocks) * numFrames >= thresholdFrames) {
-                ctx->calmBlocks = 0;
-                ctx->shrunk = true;
-                int32_t smaller = maxVal(ctx->floorFrames, cur - ctx->burstFrames);
-                aaudio_result_t set = gApi.setBufferSizeInFrames(stream, smaller);
-                if (set > 0) __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
-            }
-        }
-    }
-
-    if (ctx->callbacks >= 8 && (ctx->callbacks & 7) == 0) {
-        int64_t framePos = 0;
-        int64_t timeNs = 0;
-        if (gApi.getTimestamp(stream, CLOCK_MONOTONIC, &framePos, &timeNs) == AAUDIO_OK) {
-            int64_t now = monotonicNs();
-            int64_t heard = framePos + (now - timeNs) * ctx->sampleRate / 1000000000LL;
-            int64_t written = gApi.getFramesWritten(stream);
-            int64_t ms = (written - heard) * 1000 / ctx->sampleRate;
-            if (ms >= 1 && ms <= 999) {
-                __atomic_store_n(&ctx->latencyMs, static_cast<int32_t>(ms), __ATOMIC_RELAXED);
-            }
-        }
-    }
-
+    // Nothing else here: every AAudio call below is done by nativePollStats on the
+    // control thread. A lock or a binder call on this thread would be heard as a glitch.
+    __atomic_add_fetch(&ctx->callbacks, 1, __ATOMIC_RELAXED);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -464,6 +412,67 @@ Java_io_github_timotheegrollier_flx4pocket_AAudioNative_nativePollStats(
     auto* ctx = reinterpret_cast<StreamCtx*>(handle);
     if (!ctx) return;
     __atomic_store_n(&ctx->playing, static_cast<uint8_t>(playing == JNI_TRUE ? 1 : 0), __ATOMIC_RELAXED);
+
+    AAudioStream* stream = ctx->stream;
+    if (stream && gApi.ok && __atomic_load_n(&ctx->closing, __ATOMIC_ACQUIRE) == 0) {
+        // Control work, never in the data callback: AAudio queries and buffer resizing
+        // are not real-time safe, and a stall there is heard as a glitch or a stuck buffer.
+        int32_t callbacks = __atomic_load_n(&ctx->callbacks, __ATOMIC_RELAXED);
+        if (!ctx->polled) {
+            ctx->polled = true;
+            int32_t actualBuf = gApi.getBufferSizeInFrames(stream);
+            if (actualBuf > ctx->floorFrames) {
+                aaudio_result_t set = gApi.setBufferSizeInFrames(stream, ctx->floorFrames);
+                if (set > 0) __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
+            }
+            ctx->xRunAtStart = gApi.getXRunCount(stream);
+            ctx->lastXRun = ctx->xRunAtStart;
+        } else {
+            int32_t xrun = gApi.getXRunCount(stream);
+            if (xrun > ctx->lastXRun) {
+                ctx->lastXRun = xrun;
+                __atomic_store_n(&ctx->dropouts, xrun - ctx->xRunAtStart, __ATOMIC_RELAXED);
+                ctx->calmFrames = 0;
+                int32_t cur = __atomic_load_n(&ctx->curBufferFrames, __ATOMIC_RELAXED);
+                if (cur < ctx->maxTargetFrames) {
+                    int32_t grown = minVal(ctx->maxTargetFrames, cur + ctx->burstFrames);
+                    aaudio_result_t set = gApi.setBufferSizeInFrames(stream, grown);
+                    if (set > 0) {
+                        __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
+                        cur = set;
+                    }
+                }
+                // A size that underran is needed: the calm shrink stays at or above it, so the
+                // buffer cannot drop back and glitch again every calm period.
+                ctx->floorFrames = maxVal(ctx->floorFrames, cur);
+            } else {
+                ctx->calmFrames += static_cast<int64_t>(callbacks - ctx->lastCallbacks) * ctx->burstFrames;
+                bool isPlaying = __atomic_load_n(&ctx->playing, __ATOMIC_RELAXED) != 0;
+                int64_t thresholdFrames = static_cast<int64_t>(ctx->sampleRate) * (isPlaying ? 30 : 10);
+                int32_t cur = __atomic_load_n(&ctx->curBufferFrames, __ATOMIC_RELAXED);
+                if (cur > ctx->floorFrames && ctx->calmFrames >= thresholdFrames) {
+                    ctx->calmFrames = 0;
+                    int32_t smaller = maxVal(ctx->floorFrames, cur - ctx->burstFrames);
+                    aaudio_result_t set = gApi.setBufferSizeInFrames(stream, smaller);
+                    if (set > 0) __atomic_store_n(&ctx->curBufferFrames, set, __ATOMIC_RELAXED);
+                }
+            }
+        }
+        ctx->lastCallbacks = callbacks;
+
+        int64_t framePos = 0;
+        int64_t timeNs = 0;
+        if (gApi.getTimestamp(stream, CLOCK_MONOTONIC, &framePos, &timeNs) == AAUDIO_OK) {
+            int64_t now = monotonicNs();
+            int64_t heard = framePos + (now - timeNs) * ctx->sampleRate / 1000000000LL;
+            int64_t written = gApi.getFramesWritten(stream);
+            int64_t ms = (written - heard) * 1000 / ctx->sampleRate;
+            if (ms >= 1 && ms <= 999) {
+                __atomic_store_n(&ctx->latencyMs, static_cast<int32_t>(ms), __ATOMIC_RELAXED);
+            }
+        }
+    }
+
     jint s[4] = {
         __atomic_load_n(&ctx->curBufferFrames, __ATOMIC_RELAXED),
         __atomic_load_n(&ctx->dropouts, __ATOMIC_RELAXED),

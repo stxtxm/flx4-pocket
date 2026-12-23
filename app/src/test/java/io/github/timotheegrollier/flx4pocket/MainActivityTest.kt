@@ -190,37 +190,6 @@ class MainActivityTest {
     }
 
     @Test
-    fun `touching the sync master never drags the synced deck`() {
-        val activity = launch().get()
-        val engine = activity.engine
-        val a = engine.decks[0]
-        val b = engine.decks[1]
-        loadDemoTrack(a, "A", "", bpm = 124.0, at = 10.0)
-        loadDemoTrack(b, "B", "", bpm = 126.0, at = 10.0)
-        a.togglePlay()
-        b.togglePlay()
-        eventually("both decks run") { a.speed > 0.0 && b.speed > 0.0 }
-        activity.onSync(1) // B follows A
-        assertTrue(b.syncEnabled)
-        assertEquals(0, engine.masterDeckIndex)
-        eventually("B plays at A's tempo") { kotlin.math.abs(b.effectiveBpm() - 124.0) < 0.05 }
-        val playing = b.effectiveBpm()
-
-        a.bend(20) // the DJ pushes deck A: the deck B that keeps playing takes the reference
-        eventually("the untouched deck becomes the master") { engine.masterDeckIndex == 1 }
-        assertFalse("B plays free", b.syncEnabled)
-        assertTrue("the touched deck follows it", a.syncEnabled)
-        assertEquals("B kept the tempo it was playing", playing, b.effectiveBpm(), 0.01)
-        assertEquals("A plays at B's tempo now", playing, a.effectiveBpm(), 0.01)
-
-        b.bend(20) // and the other way round: touching B hands the reference back to A
-        eventually("the reference passes back") { engine.masterDeckIndex == 0 }
-        assertFalse("A plays free", a.syncEnabled)
-        assertTrue("B follows it", b.syncEnabled)
-        assertEquals(playing, a.effectiveBpm(), 0.01)
-    }
-
-    @Test
     fun `a channel meter reads before the fader and the crossfader, as on the FLX4`() {
         val activity = launch().get()
         val engine = activity.engine

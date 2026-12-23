@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.11.2
+
+### Fixed
+
+- **Freeze mid-set that sounded like a roll stuck at 1/16 or 1/32:** the AAudio
+  data callback is now render-only. Every AAudio query it used to make
+  (`getXRunCount`, `setBufferSizeInFrames`, `getTimestamp`, `getFramesWritten`)
+  moved to `nativePollStats`, run by a new `flx4-aaudio-stats` thread five times a
+  second, and the per-block JNI stats call left the callback. The real-time thread
+  no longer touches anything that can take a lock or wait on the HAL.
+- **Memory pressure during long sets:** `TrackBuffer` stores a track in 8 KB
+  chunks allocated as decoding progresses, instead of one contiguous array of up
+  to ~160 MB per deck (whose allocation could trigger a long GC pause mid-set);
+  a chunk that cannot be allocated stops that deck's buffering and keeps
+  streaming instead of failing. Its capacity is now capped at a fifth of the
+  heap per deck (and 15 min), so two decks never hold more than two fifths and
+  the collector stays away from the audio path. `PcmRing` writes walk the ring
+  instead of taking a modulo per frame.
+- **Analysis no longer competes with the mixer:** grid + waveform analysis runs
+  on its own single `track-analysis` thread at the lowest priority, one track at
+  a time, instead of a four-thread pool shared with track loads and updates. The
+  onset collector is pre-sized from the track duration and the estimator reuses
+  its arrays instead of copying them.
+- **PLAY on the FLX4 starts at once:** a synced deck used to wait silently up to
+  one beat for the master's beat before sounding. It now jumps onto the master's
+  beat from silence (inaudible) and plays immediately, as SHIFT + PLAY does.
+- **Beat Sync:** touching, jogging, cueing or seeking either deck no longer moves
+  the master role, so the synced deck is never disturbed. Only when the master
+  stops while the other deck plays does the playing deck become master, with its
+  sync released at its exact BPM. A pair armed on a parked master (SYNC on
+  either deck) still starts in either order.
+- **Stuck roll / pad FX:** a roll or pad FX now ends when another pad is pressed,
+  or when the deck is cued or paused, so a lost USB note-off can no longer leave
+  a short loop running.
+
 ## 0.11.1
 
 ### Fixed

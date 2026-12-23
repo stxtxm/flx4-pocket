@@ -711,7 +711,7 @@ class DeckTest {
     }
 
     @Test
-    fun `PLAY starts a synced deck on the master's beat`() {
+    fun `PLAY starts a synced deck at once, on the master's beat`() {
         val master = master(126.0, anchor = 0.1)
         master.togglePlay()
         play(1.0, target = master)
@@ -724,17 +724,14 @@ class DeckTest {
             "the test starts it off the master's beat",
             abs(BeatGrid.phaseError(master.phase(), deck.phase())) > 0.05
         )
-        deck.togglePlay() // PLAY: quantized launch waits for the master's beat cleanly
-        // First 10 ms before the beat arrives: the deck holds at its cue without skipping/chopping Beat 1
+        deck.togglePlay() // PLAY: no silent wait, the deck lands on the master's beat and plays
         together(0.01, master)
-        assertEquals(4.0, deck.positionSec, 1e-6)
-        // Once master reaches its beat (~0.2 s later), the first kick launches sample-accurately on Beat 1
-        together(0.25, master)
+        assertTrue("it starts at once, not a beat later", abs(deck.positionSec - 4.0) <= 0.27)
         assertEquals(
             "PLAY lands on the master's beat, as rekordbox does",
             0.0,
             BeatGrid.phaseError(master.phase(), deck.phase()),
-            1e-6
+            1e-3
         )
         assertEquals(126.0, deck.effectiveBpm(), 1e-6)
         together(10.0, master)
@@ -878,63 +875,6 @@ class DeckTest {
     }
 
     @Test
-    fun `the sync reference passes to the playing deck when the master is taken hold of`() {
-        val other = master(126.0)
-        other.seekTo(1.0)
-        other.togglePlay()
-        deck.seekTo(1.0)
-        deck.togglePlay()
-        assertTrue(deck.engageSync(other))
-        repeat((0.5 * Deck.SAMPLE_RATE / 256).toInt()) {
-            deck.render(256, l, r, other)
-            other.render(256, l, r, null)
-        }
-        assertEquals(0.0, BeatGrid.phaseError(other.phase(), deck.phase()), 1e-3)
-
-        // The DJ takes hold of the master: the follower, which is playing, becomes the reference.
-        val speed = deck.effectiveBpm()
-        assertTrue(other.followSync(deck))
-        deck.releaseSync()
-        assertFalse("the playing deck is free and keeps its speed", deck.syncEnabled)
-        assertEquals(speed, deck.effectiveBpm(), 1e-6)
-        assertTrue("the touched deck follows it", other.syncEnabled)
-        assertEquals(speed, other.effectiveBpm(), 1e-6)
-
-        var frames = 0L
-        fun blocks(seconds: Double) {
-            val n = (seconds * Deck.SAMPLE_RATE / 256).toInt().coerceAtLeast(1)
-            repeat(n) {
-                deck.render(256, l, r, null)
-                other.render(256, l, r, deck)
-            }
-            frames += n * 256L
-        }
-        blocks(1.0)
-        val before = deck.positionSec
-        frames = 0L
-        repeat(6) {
-            other.bend(5) // the DJ pushes the touched deck's jog
-            blocks(0.05)
-        }
-        blocks(0.5)
-        assertEquals(
-            "the playing deck advanced at its own speed, untouched",
-            before + frames / Deck.SAMPLE_RATE.toDouble() * (speed / 120.0),
-            deck.positionSec,
-            1e-3
-        )
-        val offset = abs(BeatGrid.phaseError(deck.phase(), other.phase()))
-        assertTrue("the jog moved the touched deck ($offset)", offset > 0.025)
-        blocks(2.0)
-        assertEquals(
-            "the touched deck keeps the kick where the DJ put it",
-            offset,
-            abs(BeatGrid.phaseError(deck.phase(), other.phase())),
-            2e-3
-        )
-    }
-
-    @Test
     fun `background analysis grid does not overwrite manual TAP`() {
         deck.tapGrid(126.0)
         deck.setGrid(120.0, 0.25, 3.0, fromAnalysis = true)
@@ -942,7 +882,7 @@ class DeckTest {
     }
 
     @Test
-    fun `PLAY on a synced deck snaps off silent lead-in so Kick 1 hits on the master beat`() {
+    fun `PLAY on a synced deck starts on Kick 1 of the master beat`() {
         val master = master(120.0, anchor = 0.0)
         master.togglePlay()
         play(0.45, target = master) // phase 0.90 (50 ms before next beat)
@@ -952,9 +892,9 @@ class DeckTest {
         deck.seekTo(0.0) // e.g. user pressed TO_START or CUE back to 0.0 before pressing PLAY
         deck.togglePlay()
 
-        assertEquals("snapped to Kick 1 before waiting for master", 0.25, deck.positionSec, 1e-9)
+        assertEquals("snapped to Kick 1 on PLAY", 0.25, deck.positionSec, 1e-9)
         together(0.08, master)
-        assertTrue("launched after master beat", deck.positionSec > 0.26)
+        assertTrue("it plays at once", deck.positionSec > 0.26)
         assertEquals("Kick 1 landed exact on master beat", 0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
     }
 
@@ -975,21 +915,21 @@ class DeckTest {
     }
 
     @Test
-    fun `quantized sync launch adapts dynamically when master changes tempo during wait`() {
+    fun `quantized sync launch starts at once, aligned, when the master is mid-beat`() {
         val master = master(120.0, anchor = 0.0)
         master.togglePlay()
-        play(0.30, target = master) // phase 0.60, waiting 0.40 beats (~0.20 s)
+        play(0.30, target = master) // phase 0.60
 
         deck.seekTo(0.0)
         assertTrue(deck.engageSync(master))
         deck.togglePlay()
         together(0.05, master)
-        assertEquals("still waiting at 0.0", 0.0, deck.positionSec, 1e-9)
-
-        master.setTempoNormalized(0.8) // master speeds up +8% mid-wait
-        together(0.25, master)
-        assertTrue("launched smoothly once master hit beat", deck.positionSec > 0.01)
+        assertTrue("it plays from the first block, no silent wait", deck.positionSec > 0.0)
         assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3)
+
+        master.setTempoNormalized(0.8) // master speeds up +8%: the launch already happened
+        together(0.25, master)
+        assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-2)
     }
 
     @Test
@@ -1093,7 +1033,7 @@ class DeckTest {
     }
 
     @Test
-    fun `PLAY on a synced deck starting near the kick waits for the exact beat without skipping`() {
+    fun `PLAY on a synced deck near the kick starts at once, just before it`() {
         val master = master(120.0, anchor = 0.0)
         master.togglePlay()
         play(0.48, target = master) // 20 ms before the beat at 0.5 s (phase ~0.96)
@@ -1104,31 +1044,34 @@ class DeckTest {
         assertEquals(0.0, deck.positionSec, 1e-9)
 
         deck.togglePlay()
-        // Wait 1 block (256 frames = 5.8 ms): deck stays paused cleanly at 0.0 waiting for the beat
         deck.render(256, l, r, master)
         master.render(256, l, r, null)
-        assertEquals("waits cleanly at sample 0 instead of playing early flam", 0.0, deck.positionSec, 1e-9)
-
-        // Advance past the beat (30 ms total): deck launches at exact sample of the beat and is locked to 0.0 error
+        assertTrue("it plays from the first block, no silent wait", deck.positionSec > 0.0)
+        assertEquals(
+            "the first kick aligns on the master beat",
+            0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3
+        )
         together(0.03, master)
-        assertTrue("playing past beat 1", deck.positionSec > 0.005)
-        assertEquals("first kick aligned sample-accurately on master beat", 0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-4)
+        assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-4)
     }
 
     @Test
-    fun `PLAY pressed just past 3 ms after beat waits cleanly for the next beat without flamming`() {
+    fun `PLAY just after the beat starts at once, aligned, without flamming`() {
         val master = master(120.0, anchor = 0.0)
         master.togglePlay()
-        play(0.506, target = master) // 6 ms past beat 1 (phase ~0.012 > 0.006 tolerance)
+        play(0.506, target = master) // 6 ms past beat 1 (phase ~0.012)
 
         deck.seekTo(0.0)
         assertTrue(deck.engageSync(master))
         deck.togglePlay()
         together(0.05, master)
-        assertEquals("waits instead of producing a 6 ms double-kick flam", 0.0, deck.positionSec, 1e-9)
+        assertTrue("it plays at once instead of waiting for the next beat", deck.positionSec > 0.0)
+        assertEquals(
+            "no 6 ms double-kick flam: the deck starts on the master's phase",
+            0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-3
+        )
 
         together(0.50, master)
-        assertTrue("launches once the next master beat arrives", deck.positionSec > 0.01)
         assertEquals(0.0, BeatGrid.phaseError(master.phase(), deck.phase()), 1e-4)
     }
 

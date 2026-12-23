@@ -113,12 +113,12 @@ class AudioSource(context: Context, private val uri: Uri) : PcmSource {
 
     private fun fillLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-        // shortcut: files over 15 min (DJ mixes) only stream, so far jumps there can still gap; raise the cap if memory allows.
+        // Long files (DJ mixes) only stream beyond the memory budget, so far jumps there can still gap.
         if (durationSec <= 0.0 || durationSec > MAX_BUFFER_SECONDS) return
         var fits = true
         val reachedEnd = PcmDecoder.decode(appContext, uri) { stereo, frames, rate, _ ->
             val buffer = track ?: try {
-                TrackBuffer(rate, ((durationSec + 1.0) * rate).toInt()).also { track = it }
+                TrackBuffer(rate, bufferFrames(rate, durationSec)).also { track = it }
             } catch (_: OutOfMemoryError) {
                 return@decode false // keep streaming only
             }
@@ -224,7 +224,23 @@ class AudioSource(context: Context, private val uri: Uri) : PcmSource {
         private const val RING_SECONDS = 24
         private const val AHEAD_SECONDS = 6
 
-        /** Longest track decoded whole: 15 min is about 160 MB. */
+        /** Longest track decoded whole: 15 min is about 160 MB at 48 kHz. */
         private const val MAX_BUFFER_SECONDS = 15 * 60
+
+        /**
+         * Frames a whole-track buffer may hold: the track, capped by its share of the heap.
+         * Two decks take at most two fifths of the heap, so the rest (ring, analysis,
+         * codecs) always fits and the collector is never pushed into long pauses
+         * mid-set. A small heap simply buffers fewer minutes and streams beyond.
+         */
+        internal fun bufferFrames(rate: Int, durationSec: Double): Int {
+            val heapShare = Runtime.getRuntime().maxMemory() / 5
+            val budget = (heapShare / 4).coerceAtLeast(MIN_BUFFER_BYTES / 4).coerceAtMost(Int.MAX_VALUE.toLong())
+            val wanted = ((durationSec + 1.0) * rate).toLong()
+            return wanted.coerceAtMost(budget).toInt()
+        }
+
+        /** Never give a deck less than about a minute and a half of buffer, unless the heap cannot take it. */
+        private const val MIN_BUFFER_BYTES = 16L * 1024 * 1024
     }
 }

@@ -232,10 +232,13 @@ dropped, so there is no silent gap. If the mixer finds a frame missing for
 250 ms (for example scratching far backwards), it requests a seek itself.
 
 A second thread (`flx4-fill`) decodes the whole track at full speed into a
-`TrackBuffer`: 16-bit stereo, about 10 MB a minute, for tracks up to 15
-minutes. Android keeps direct buffers on the Java heap, so the manifest asks
-for a large heap (`largeHeap`): two 15-minute tracks need about 320 MB. If a
-buffer still does not fit, that deck only streams. Reads prefer it, so within
+`TrackBuffer`: 16-bit stereo, about 10 MB a minute, stored in small chunks
+(2048 frames each) allocated as decoding progresses, so no giant contiguous
+allocation ever lands on the heap mid-set. Its capacity is the track, capped
+at a fifth of the heap (and at 15 minutes): two decks take at most two fifths,
+the rest stays for the ring, the analysis and the codecs, and the collector is
+never pushed into a long pause by the buffers. If a buffer still does not fit,
+that deck only streams. Reads prefer it, so within
 seconds of loading every jump (hot cue, loop, beat jump, needle) finds its
 audio already decoded, and the streaming decoder stops. Longer files only
 stream.
@@ -282,14 +285,11 @@ the same reason.
   are guarded against late background analysis completion. In `AudioSource`,
   initial streaming writes use sequential decoded frame indices and compensate
   initial container PTS offsets on seeks so `PcmRing`, `TrackBuffer`, and
-  `BpmAnalyzer` align sample-for-sample. When launching a paused synced deck via
-  `PLAY` with Quantize enabled, `Deck` arms a live dynamic launch check
-  (`syncLaunchPending` / `syncLaunchWaiting`) that follows the master's real-time
-  tempo and phase until the exact sample the master hits a shared beat (across
-  0.5x, 1x, or 2x octaves) so Beat 1's kick starts intact on the master's kick
-  without chopping the attack or skipping to Beat 2; only within `0.006` beats
-  (~3 ms at 120 BPM) right after the beat does playback start immediately from
-  sample 0 and catch up smoothly via a temporary pitch bend (`<= ±4%`). Pressing
+  `BpmAnalyzer` align sample-for-sample. When launching a paused synced deck
+  via `PLAY` with Quantize enabled, `Deck` jumps the playhead onto the
+  master's shared beat before the first sample (`syncLaunchPending`), so the
+  sound starts at once, on the beat, instead of waiting silently up to one
+  beat for it; the jump is made from silence, so it is inaudible. Pressing
   `SYNC` while a deck is already playing aligns directly along the shortest
   phase path (`alignToMasterPhase`) without pre-snapping to the follower's own
   grid, avoiding double jumps near half-beat. Before locking (and when a refined
@@ -307,13 +307,15 @@ the same reason.
   `TAP` resets the offset to zero beat-to-beat lock. A beat roll or loop point
   held under the jog is likewise left alone, and a settled loop aligns like
   the rest of the deck so its first kick stays on the master's kick as it wraps.
-  The same hold applies the other way round: when the DJ takes hold of the sync
-  master itself (play/pause, cue, seek, hot cue, beat jump, memory cue, jog,
-  scratch, nudge; counted in `Deck.manualOps`), `AudioEngine.handOverTouchedMaster`
-  hands the reference over to the deck that keeps playing, as on Pioneer
-  players. The playing deck folds its sync factor into its own tempo and plays
-  free, untouched; the touched deck follows it and its manual move becomes the
-  held `syncPhaseOffset`. Touching the master never drags the synced deck.
+  The same hold applies the other way round: when the DJ takes hold of a deck
+  (play/pause, cue, seek, hot cue, beat jump, memory cue, jog, scratch, nudge),
+  nothing moves: the master keeps its role and the synced deck is never
+  disturbed. Only when the master stops while the other deck plays does
+  `AudioEngine.settleMaster` hand the role over: the playing deck's sync is
+  released (it keeps its exact playing BPM) and it becomes the master. A master
+  that was already parked when the pair was armed (SYNC on either deck, in
+  either start order) stays the reference until it plays, so a pair can still
+  be started in either order.
   `moveGrid` carries the loop points with an anchor correction, so a wrap does
   not put the deck back on the old phase. The initial snap and the running
   correction crossfade over 12 ms; a parked master gives one alignment at the
@@ -482,8 +484,10 @@ destroyed.
 | `flx4-mixer` (urgent audio) | mix loop + `AudioTrack` writes (API 26 / fallback when AAudio unavailable) |
 | `flx4-decode`, one per deck | MediaExtractor + MediaCodec + ring writes, until the track buffer is complete |
 | `flx4-fill`, one per deck (background priority) | whole-track decode into the `TrackBuffer` |
+| `flx4-aaudio-stats` | polls the AAudio stream's xruns, latency and buffer size off the audio thread, 5 times a second |
 | `flx4-recorder`, while REC is on | PCM conversion and file writes |
-| worker pool (4) | folder scan, track load, analysis, update check / download |
+| worker pool (4) | folder scan, track load, update check / download |
+| `track-analysis` (min priority) | one at a time: beat grid + waveform analysis |
 
 Deck transport methods and `Deck.render()` are synchronized on the deck; plain
 mixer parameters are volatile.

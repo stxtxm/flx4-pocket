@@ -8,13 +8,18 @@ import kotlin.math.roundToInt
  * cue, loop, beat jump, needle) plays at once: no codec seek, no gap.
  *
  * About 10 MB a minute on the Java heap: the manifest asks for a large heap, so
- * two long tracks fit. A plain array: the mixer reads up to 32 samples a frame,
- * and a direct buffer's get() costs several calls each. One writer
- * thread, one reader thread (the mixer). Android-free.
+ * two long tracks fit. Storage is split in small chunks allocated as decoding
+ * progresses: no giant contiguous allocation on the heap (which could trigger
+ * a long GC pause right in the middle of a set), and a track that cannot fit
+ * or hits OutOfMemory keeps streaming instead of failing.
+ *
+ * One writer thread, one reader thread (the mixer). Android-free.
  */
 class TrackBuffer(val sampleRate: Int, private val capacityFrames: Int) {
 
-    private val pcm = ShortArray(capacityFrames * 2)
+    // 2048 frames = 8 KB of 16-bit stereo per chunk, below Android's large-object
+    // threshold so chunks stay cheap to allocate and to free.
+    private val chunks = arrayOfNulls<ShortArray>((capacityFrames + CHUNK_FRAMES - 1) / CHUNK_FRAMES)
 
     private val weights = FloatArray(Sinc.TAPS)
 
@@ -29,12 +34,30 @@ class TrackBuffer(val sampleRate: Int, private val capacityFrames: Int) {
 
     /** Appends interleaved stereo; false when it did not all fit. */
     fun append(stereo: FloatArray, count: Int): Boolean {
-        val n = minOf(count, capacityFrames - frames)
-        val first = frames * 2
-        for (i in 0 until n * 2) {
-            pcm[first + i] = (stereo[i] * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
+        val first = frames
+        val n = minOf(count, capacityFrames - first)
+        var added = 0
+        while (added < n) {
+            val frame = first + added
+            val chunkIndex = frame shr CHUNK_SHIFT
+            val chunk = chunks[chunkIndex] ?: try {
+                val length = minOf(CHUNK_FRAMES, capacityFrames - (chunkIndex shl CHUNK_SHIFT)) * 2
+                ShortArray(length).also { chunks[chunkIndex] = it }
+            } catch (_: OutOfMemoryError) {
+                frames = first + added
+                return false
+            }
+            val inChunk = frame and CHUNK_MASK
+            val take = minOf(n - added, CHUNK_FRAMES - inChunk)
+            var src = added * 2
+            var dst = inChunk * 2
+            val end = dst + take * 2
+            while (dst < end) {
+                chunk[dst++] = (stereo[src++] * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
+            }
+            added += take
         }
-        frames += n
+        frames = first + n
         return n == count
     }
 
@@ -47,22 +70,32 @@ class TrackBuffer(val sampleRate: Int, private val capacityFrames: Int) {
         val index = frame.toInt()
         val t = (frame - index).toFloat()
         if (t == 0f) { // a whole frame: the sample itself
-            out[0] = get(index * 2)
-            out[1] = get(index * 2 + 1)
+            val chunk = chunks[index shr CHUNK_SHIFT] ?: return false
+            val at = (index and CHUNK_MASK) shl 1
+            out[0] = chunk[at] / 32768f
+            out[1] = chunk[at + 1] / 32768f
             return true
         }
         Sinc.weigh(t, weights)
+        val last = available - 1
         var left = 0f
         var right = 0f
         for (k in 0 until Sinc.TAPS) {
-            val at = (index + k - Sinc.BEFORE).coerceIn(0, available - 1) * 2
-            left += get(at) * weights[k]
-            right += get(at + 1) * weights[k]
+            // Edges reuse the end frame.
+            val f = (index + k - Sinc.BEFORE).coerceIn(0, last)
+            val chunk = chunks[f shr CHUNK_SHIFT] ?: continue
+            val at = (f and CHUNK_MASK) shl 1
+            left += chunk[at] / 32768f * weights[k]
+            right += chunk[at + 1] / 32768f * weights[k]
         }
         out[0] = left
         out[1] = right
         return true
     }
 
-    private fun get(i: Int): Float = pcm[i] / 32768f
+    private companion object {
+        const val CHUNK_SHIFT = 11
+        const val CHUNK_FRAMES = 1 shl CHUNK_SHIFT // 2048 frames, ~43 ms at 48 kHz
+        const val CHUNK_MASK = CHUNK_FRAMES - 1
+    }
 }

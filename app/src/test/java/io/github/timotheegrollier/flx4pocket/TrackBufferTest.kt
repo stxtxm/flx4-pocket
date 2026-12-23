@@ -21,7 +21,7 @@ class TrackBufferTest {
 
         assertFalse("only six more frames fit", buffer.append(FloatArray(20) { 1f }, 10))
         assertTrue(buffer.has(8.5))
-        assertTrue(buffer.sample(9.0 - 1e-9, out))
-        assertEquals(1f, out[0], 1e-3f)
+        assertTrue("the last frame is decoded", buffer.sample(9.0 - 1e-9, out))
+        assertEquals("and reads back", 1f, out[0], 1e-3f)
     }
 }

@@ -139,6 +139,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
     private val infoWorker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "library-info").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
     }
+    /**
+     * Whole-track analysis (grid + waveform), one track at a time and at the lowest priority: a
+     * load during a set must never run three full decodes at once next to the mixer.
+     */
+    private val analysisWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "track-analysis").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }
     /** Library folder scans must not steal CPU from the mixer while a set is playing. */
     private val scanWorker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "library-scan").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
@@ -323,6 +330,8 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         midi.close()
         engine.close()
         work.shutdownNow()
+        analysisWorker.shutdownNow()
+        infoWorker.shutdownNow()
         scanWorker.shutdownNow()
         getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focusRequest)
         super.onDestroy()
@@ -1763,11 +1772,13 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                     panel.message = null
                     onLoaded(deck)
                 }
-                TrackAnalyzer.analyze(
-                    this, track, cache, stale,
-                    onWaveform = { waveform -> ui.post { if (!stale()) deck.waveform = waveform } },
-                    onGrid = { grid -> ui.post { if (!stale()) deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true) } }
-                )
+                analysisWorker.execute {
+                    TrackAnalyzer.analyze(
+                        this, track, cache, stale,
+                        onWaveform = { waveform -> ui.post { if (!stale()) deck.waveform = waveform } },
+                        onGrid = { grid -> ui.post { if (!stale()) deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true) } }
+                    )
+                }
             } catch (e: Exception) {
                 ui.post {
                     if (stale()) return@post

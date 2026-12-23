@@ -1,6 +1,5 @@
 package io.github.timotheegrollier.flx4pocket
 
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -116,19 +115,6 @@ class Deck(val index: Int) {
     /** Pitch bend held from the touch UI, as a fraction of speed (e.g. 0.04). */
     @Volatile
     var nudge: Double = 0.0
-        set(value) {
-            if (value != 0.0 && field != value) manualOps.incrementAndGet()
-            field = value
-        }
-
-    /**
-     * Counts changes to this deck's transport and playhead that the mixer must notice: the DJ's
-     * play/pause, cue, seek, hot cue, beat jump, memory cue, jog, scratch and nudge, plus the
-     * track reaching its natural end. The mixer uses it to hand the sync master role to the deck
-     * that keeps playing, as Pioneer players do, so touching the master never drags the synced
-     * deck. Atomic: the nudge setter, deck methods and the audio thread all reach it unlocked.
-     */
-    internal val manualOps = AtomicLong()
 
     @Volatile
     var cuePointSec: Double = 0.0
@@ -190,8 +176,6 @@ class Deck(val index: Int) {
     private var syncOctave = 1.0 // 0.5 or 2.0 when the master's tempo is nearer double or half this deck's
     private var syncGrids = Double.NaN // the grids' tempo ratio the octave was chosen for
     private var syncLaunchPending = false
-    private var syncLaunchWaiting = false
-    private var syncPrevWaitBeats = Double.MAX_VALUE
     private var syncPhaseOffset = 0.0 // DJ jog/scratch phase offset held while synced, in shared master beats
     private var jogAdjustingSync = false
     private var gridTapped = false
@@ -304,8 +288,6 @@ class Deck(val index: Int) {
         gridPhaseChecked = Double.NaN
         gridPhaseCheckedSize = -1
         syncLaunchPending = false
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
         releaseSyncInternal()
         resetFilters()
     }
@@ -330,14 +312,11 @@ class Deck(val index: Int) {
     @Synchronized
     fun togglePlay() {
         if (source == null) return
-        manualOps.incrementAndGet()
         if (playing) {
             // PLAY while CUE is held: the deck keeps playing once CUE is released, as on CDJs.
             if (!cuePreview) playing = false
             cuePreview = false
             syncLaunchPending = false
-            syncLaunchWaiting = false
-            syncPrevWaitBeats = Double.MAX_VALUE
             return
         }
         if (durationSec > 0 && positionSec >= durationSec - 0.05) seekToInternal(0.0)
@@ -349,8 +328,6 @@ class Deck(val index: Int) {
             }
         }
         syncLaunchPending = syncEnabled
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
         playing = true
     }
 
@@ -358,23 +335,18 @@ class Deck(val index: Int) {
     @Synchronized
     fun playFromCue() {
         if (source == null) return
-        manualOps.incrementAndGet()
         cuePreview = false
         seekToInternal(cuePointSec)
         syncLaunchPending = syncEnabled
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
         playing = true
     }
 
     @Synchronized
     fun pause() {
-        manualOps.incrementAndGet()
+        releaseFxPad() // a held roll or pad FX ends with the deck
         playing = false
         cuePreview = false
         syncLaunchPending = false
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
     }
 
     /**
@@ -385,20 +357,16 @@ class Deck(val index: Int) {
     @Synchronized
     fun cueDown() {
         if (source == null) return
-        manualOps.incrementAndGet()
+        releaseFxPad() // a held roll or pad FX ends when the deck is cued
         when {
             playing -> {
                 playing = false
                 syncLaunchPending = false
-                syncLaunchWaiting = false
-                syncPrevWaitBeats = Double.MAX_VALUE
                 seekToInternal(cuePointSec)
             }
             abs(positionSec - cuePointSec) < 0.03 -> {
                 cuePreview = true
                 syncLaunchPending = false
-                syncLaunchWaiting = false
-                syncPrevWaitBeats = Double.MAX_VALUE
                 playing = true
             }
             else -> {
@@ -411,24 +379,19 @@ class Deck(val index: Int) {
     @Synchronized
     fun cueUp() {
         if (!cuePreview) return
-        manualOps.incrementAndGet()
         cuePreview = false
         playing = false
         syncLaunchPending = false
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
         seekToInternal(cuePointSec)
     }
 
     @Synchronized
     fun seekTo(seconds: Double) {
-        manualOps.incrementAndGet()
         seekToInternal(seconds)
     }
 
     @Synchronized
     fun seekBy(seconds: Double) {
-        manualOps.incrementAndGet()
         seekToInternal(positionSec + seconds)
     }
 
@@ -464,7 +427,6 @@ class Deck(val index: Int) {
     @Synchronized
     fun bend(ticks: Int) {
         if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
-        manualOps.incrementAndGet()
         if (playing) {
             // About 1 ms of travel per tick at 128 frames, half of it within 20 ms; the time
             // constant keeps that feel when the mixer's block size changes.
@@ -484,7 +446,6 @@ class Deck(val index: Int) {
     @Synchronized
     fun search(ticks: Int) {
         if (adjusting) return adjustLoop(ticks * JOG_TICK_SECONDS)
-        manualOps.incrementAndGet()
         if (!playing) {
             seekToInternal(positionSec + ticks * SEARCH_TICK_SECONDS)
             updatePausedSyncOffset()
@@ -496,7 +457,6 @@ class Deck(val index: Int) {
     @Synchronized
     fun scratchBegin() {
         if (source == null || adjusting || scratching) return
-        manualOps.incrementAndGet()
         scratching = true
         scratchPending = 0.0
         scratchRate = 0.0
@@ -793,8 +753,6 @@ class Deck(val index: Int) {
         followTempo(master)
         syncEnabled = true
         syncLaunchPending = false
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
         syncPhaseOffset = 0.0
         jogAdjustingSync = false
         jogBend = 0.0 // a push just before SYNC must not be kept as a nudge
@@ -833,26 +791,6 @@ class Deck(val index: Int) {
     }
 
     /**
-     * Follows [master] from now on without moving: the tempo is matched, and the phase lock
-     * starts on the next block from where this deck stands. Used when the sync master role moves
-     * to the other deck because the DJ took hold of this one (jog, scratch, cue, seek, play or
-     * pause), so the deck that keeps playing never chases the master's hand.
-     */
-    @Synchronized
-    fun followSync(master: Deck): Boolean {
-        if (!grid.valid || !master.grid.valid || source == null) return false
-        syncGrids = Double.NaN // choose the octave again
-        followTempo(master)
-        syncEnabled = true
-        syncLaunchPending = false
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
-        syncPhaseOffset = 0.0
-        jogAdjustingSync = false
-        return true
-    }
-
-    /**
      * Takes [master]'s tempo. 87 against 174 BPM is the same tempo: the nearer of half, same and
      * double speed, chosen at SYNC or when a grid changes, never because the master's fader moved.
      */
@@ -884,8 +822,6 @@ class Deck(val index: Int) {
         syncEnabled = false
         syncFactor = 1.0
         syncLaunchPending = false
-        syncLaunchWaiting = false
-        syncPrevWaitBeats = Double.MAX_VALUE
         syncPhaseOffset = 0.0
         jogAdjustingSync = false
     }
@@ -989,7 +925,6 @@ class Deck(val index: Int) {
         } ?: return
         calledMemory = cue
         cuePointSec = cue.inSec
-        manualOps.incrementAndGet()
         playing = false
         cuePreview = false
         seekToInternal(cue.inSec)
@@ -1085,7 +1020,6 @@ class Deck(val index: Int) {
     @Synchronized
     fun beatJump(beats: Double) {
         if (source == null) return
-        manualOps.incrementAndGet()
         var shift = beats * beatSeconds()
         if (loopActive) {
             // rekordbox's loop move: during a loop, the loop jumps with the deck.
@@ -1113,6 +1047,8 @@ class Deck(val index: Int) {
     @Synchronized
     fun padDown(mode: Int, pad: Int, shift: Boolean = false) {
         if (pad !in 0..7 || source == null) return
+        // A roll or pad FX is momentary: leaving the FX pads (or a lost USB note-off) ends it.
+        if (mode != PAD_FX1 && mode != PAD_FX2) releaseFxPad()
         when (mode) {
             PAD_HOT_CUE -> {
                 val existing = hotCues[pad]
@@ -1121,13 +1057,11 @@ class Deck(val index: Int) {
                     existing == null -> hotCues = hotCues.copyOf().also { it[pad] = snap(positionSec) }
                     // Quantize, as in rekordbox: a playing deck jumps at once but stays as far into its beat.
                     quantize && playing && grid.valid -> {
-                        manualOps.incrementAndGet()
                         val beat = grid.secondsPerBeat()
                         val target = existing + BeatGrid.phaseError(phase(), grid.phase(existing)) * beat
                         seekToInternal(if (target < 0.0) target + beat else target)
                     }
                     else -> {
-                        manualOps.incrementAndGet()
                         seekToInternal(existing)
                     }
                 }
@@ -1167,7 +1101,7 @@ class Deck(val index: Int) {
             rolling = false
             val resume = slipCursor / (source?.sampleRate ?: SAMPLE_RATE)
             val length = loopOutSec - loopInSec
-            seekToInternal(if (loopActive && resume >= loopOutSec) loopInSec + (resume - loopInSec) % length else resume)
+            seekToInternal(if (loopActive && length > 0.0 && resume >= loopOutSec) loopInSec + (resume - loopInSec) % length else resume)
         }
     }
 
@@ -1202,8 +1136,6 @@ class Deck(val index: Int) {
             stretching = false
             tailLeft = 0
             syncLaunchPending = false
-            syncLaunchWaiting = false
-            syncPrevWaitBeats = Double.MAX_VALUE
             renderFx(outL, outR, frames) // let echo and reverb tails ring out
             return
         }
@@ -1216,7 +1148,7 @@ class Deck(val index: Int) {
         val wrapLength = if (rolling) rollLength else (loopOutSec - loopInSec) * rate
         if (abs(jogBend) < 1e-5) jogBend = 0.0
         if (abs(searchBend) < 1e-5) searchBend = 0.0
-        var launchDelay = 0
+        var launched = false
         val playStep = if (playing) {
             val sync = if (syncEnabled && grid.valid && syncMaster != null && syncMaster.grid.valid && syncMaster.playing) {
                 if (waveform != null && grid.anchorSec != gridPhaseChecked) alignGridToKick()
@@ -1224,52 +1156,24 @@ class Deck(val index: Int) {
                 followTempo(syncMaster)
                 val jogActive = scratching || nudge != 0.0 || abs(jogBend) > JOG_HOLD_EPS || abs(searchBend) > JOG_HOLD_EPS
                 val holding = cuePreview || jogActive || adjusting || rolling
-                var preserveKick = false
                 if (syncLaunchPending) {
-                    if (!quantize || holding) {
-                        syncLaunchPending = false
-                        syncLaunchWaiting = false
-                        syncPrevWaitBeats = Double.MAX_VALUE
-                    } else {
-                        val own = max(1.0 / syncOctave, 1.0)
-                        val periodInSlaveBeats = 1.0 / own
-                        val err = beatError(syncMaster)
-                        if (!syncLaunchWaiting && err > 0.0 && err <= 0.006 / own) {
-                            // Tight 3 ms (~0.006 beat) immediate launch tolerance: launch from sample 0
-                            // without chopping Beat 1's kick transient.
-                            syncLaunchPending = false
-                            syncLaunchWaiting = false
-                            syncPrevWaitBeats = Double.MAX_VALUE
-                            preserveKick = true
-                        } else if (syncLaunchWaiting && syncPrevWaitBeats < 0.15 / own && err > 0.0 && err < 0.10 / own) {
-                            // Master just stepped across beat 0 between blocks while waiting: launch at once.
-                            syncLaunchPending = false
-                            syncLaunchWaiting = false
-                            syncPrevWaitBeats = Double.MAX_VALUE
-                        } else {
-                            syncLaunchWaiting = true
-                            val waitBeats = if (err <= 0.0) -err else periodInSlaveBeats - err
-                            val slaveEffectiveBpm = grid.bpm * tempoRate * syncFactor
-                            val waitFrames = if (slaveEffectiveBpm > 0.0) {
-                                ((waitBeats * 60.0 / slaveEffectiveBpm) * outputRate).roundToLong().toInt()
-                            } else 0
-                            if (waitFrames >= frames) {
-                                syncPrevWaitBeats = waitBeats
-                                java.util.Arrays.fill(outL, 0, frames, 0f)
-                                java.util.Arrays.fill(outR, 0, frames, 0f)
-                                speed = 0.0
-                                jogBend = 0.0
-                                searchBend = 0.0
-                                stretching = false
-                                tailLeft = 0
-                                renderFx(outL, outR, frames)
-                                return
-                            }
-                            launchDelay = waitFrames.coerceAtLeast(0)
-                            syncLaunchPending = false
-                            syncLaunchWaiting = false
-                            syncPrevWaitBeats = Double.MAX_VALUE
+                    syncLaunchPending = false
+                    if (quantize && !holding) {
+                        // PLAY starts the deck now, on the master's beat: the jump is made from
+                        // silence, so it is inaudible, where the old silent wait for the beat
+                        // was heard as a second of lag before the track started.
+                        var shift = BeatGrid.phaseError(beatError(syncMaster), 0.0) * grid.secondsPerBeat()
+                        // At the very start the beat behind does not exist: take the next one,
+                        // one beat later, which is the same phase.
+                        if (positionSec + shift < 0.0) shift += grid.secondsPerBeat()
+                        cursor += shift * rate
+                        if (wrap && wrapLength > 0.0) {
+                            while (cursor < wrapStart) cursor += wrapLength
+                            while (cursor >= wrapStart + wrapLength) cursor -= wrapLength
                         }
+                        positionSec = cursor / rate
+                        if (!src.hasFrame(cursor)) src.seek(positionSec)
+                        launched = true
                     }
                 }
                 if (jogActive) {
@@ -1280,11 +1184,11 @@ class Deck(val index: Int) {
                     jogAdjustingSync = false
                 }
                 var error = when {
-                    holding || launchDelay > 0 -> 0.0
+                    launched || holding -> 0.0
                     else -> BeatGrid.phaseError(beatError(syncMaster), 0.0)
                 }
                 val alignBeats = ALIGN_BEATS
-                if (!holding && !preserveKick && launchDelay == 0 && abs(error) > alignBeats) {
+                if (!holding && !launched && abs(error) > alignBeats) {
                     // Too far to bring back with the tempo: onto the master's beat at once,
                     // crossfaded like any jump. Closer than that the tempo holds it, without a click.
                     val shift = beatShift(syncMaster) * rate
@@ -1308,8 +1212,6 @@ class Deck(val index: Int) {
                 syncFactor * (1.0 + bend)
             } else {
                 syncLaunchPending = false
-                syncLaunchWaiting = false
-                syncPrevWaitBeats = Double.MAX_VALUE
                 syncFactor
             }
             // Time constants, not per-block gains: the feel stays the same if the mixer's block
@@ -1358,12 +1260,6 @@ class Deck(val index: Int) {
         val gain = MixerMath.trimGain(trim)
         var i = 0
         while (i < frames) {
-            if (i < launchDelay) {
-                outL[i] = 0f
-                outR[i] = 0f
-                i++
-                continue
-            }
             if (wrap && wrapLength > 1.0 && cursor >= wrapStart + wrapLength) {
                 // Seamless: what follows the loop end fades out while the loop start fades
                 // in; with KEY, through a grain started on the loop start itself.
@@ -1386,7 +1282,6 @@ class Deck(val index: Int) {
                     misses = 0
                     if (durationFrames > 0.0 && cursor > durationFrames - rate) {
                         playing = false // metadata duration was longer than the audio
-                        manualOps.incrementAndGet()
                     } else {
                         src.seek((cursor / rate - if (step < 0) 2.0 else 0.0).coerceAtLeast(0.0))
                     }
@@ -1432,7 +1327,6 @@ class Deck(val index: Int) {
                 cursor = durationFrames
                 if (!scratching) {
                     playing = false
-                    manualOps.incrementAndGet() // end of track: a transport change the sync handover must see
                     java.util.Arrays.fill(outL, i, frames, 0f)
                     java.util.Arrays.fill(outR, i, frames, 0f)
                     break
@@ -1459,8 +1353,6 @@ class Deck(val index: Int) {
         val clamped = seconds.coerceIn(0.0, max(0.0, durationSec))
         if (!playing) {
             syncLaunchPending = false
-            syncLaunchWaiting = false
-            syncPrevWaitBeats = Double.MAX_VALUE
         }
         // A jump past the loop (hot cue, needle, search) leaves it: it would fall straight back in.
         if (loopActive && clamped >= loopOutSec) exitLoop()

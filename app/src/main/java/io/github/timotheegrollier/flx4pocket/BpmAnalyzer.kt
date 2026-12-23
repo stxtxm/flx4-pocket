@@ -67,26 +67,35 @@ object BpmAnalyzer {
         }
     }
 
-    /** Collects coarse (~5.8 ms) and fine (~1 ms) multi-band energies of a PCM stream, the input of [estimate]. */
-    class Onsets(private val sampleRate: Int) {
+    /**
+     * Collects coarse (~5.8 ms) and fine (~1 ms) multi-band energies of a PCM stream, the input of [estimate].
+     * [durationSec], when known, sizes the arrays once: no growing copies in the middle of a set.
+     */
+    class Onsets(private val sampleRate: Int, durationSec: Double = 0.0) {
         private val hop = max(64, sampleRate / 172)
         private val fineHop = max(16, sampleRate / 1000)
         private val kickFilter = LowPass2(KICK_HZ, sampleRate)
         private val punchFilter = LowPass2(PUNCH_HZ, sampleRate)
 
-        private var energies = FloatArray(16_384)
-        private var kicks = FloatArray(16_384)
-        private var punches = FloatArray(16_384)
+        private val capacity = if (durationSec > 0.0) {
+            (durationSec.coerceAtMost(MAX_ANALYSIS_SECONDS) * sampleRate).toInt().coerceAtLeast(16_384)
+        } else {
+            0
+        }
+
+        private var energies = FloatArray(max(16_384, capacity / hop + 2))
+        private var kicks = FloatArray(max(16_384, capacity / hop + 2))
+        private var punches = FloatArray(max(16_384, capacity / hop + 2))
         private var size = 0
         private var sum = 0.0
         private var kickSum = 0.0
         private var punchSum = 0.0
         private var count = 0
 
-        private var fineFull = FloatArray(32_768)
-        private var fineKick = FloatArray(32_768)
-        private var finePunch = FloatArray(32_768)
-        private var fineBeater = FloatArray(32_768)
+        private var fineFull = FloatArray(max(32_768, capacity / fineHop + 2))
+        private var fineKick = FloatArray(max(32_768, capacity / fineHop + 2))
+        private var finePunch = FloatArray(max(32_768, capacity / fineHop + 2))
+        private var fineBeater = FloatArray(max(32_768, capacity / fineHop + 2))
         private var fineSize = 0
         private var fineSum = 0.0
         private var fineKickSum = 0.0
@@ -153,19 +162,19 @@ object BpmAnalyzer {
         fun estimate(): Estimate? {
             if (seconds < 8.0) return null
             val fps = sampleRate.toDouble() / hop
-            val rawE = energies.copyOf(size)
-            val rawK = kicks.copyOf(size)
-            val rawP = punches.copyOf(size)
+            val rawE = energies.trimmed(size)
+            val rawK = kicks.trimmed(size)
+            val rawP = punches.trimmed(size)
             val coarse = estimateCoarse(rawE, rawK, rawP, fps) ?: return null
             if (fineSize < 256) {
                 val kEnv = envelope(rawP, fps)
                 return Estimate(60.0 * fps / coarse.period, anchor(kEnv, coarse.period) / fps, coarse.confidence)
             }
             val fineFps = sampleRate.toDouble() / fineHop
-            val fullSlice = fineFull.copyOf(fineSize)
-            val kickSlice = fineKick.copyOf(fineSize)
-            val punchSlice = finePunch.copyOf(fineSize)
-            val beaterSlice = fineBeater.copyOf(fineSize)
+            val fullSlice = fineFull.trimmed(fineSize)
+            val kickSlice = fineKick.trimmed(fineSize)
+            val punchSlice = finePunch.trimmed(fineSize)
+            val beaterSlice = fineBeater.trimmed(fineSize)
             val finePeriod0 = coarse.period * (hop.toDouble() / fineHop)
             val finePeriod = refineFinePeriod(fullSlice, kickSlice, punchSlice, beaterSlice, fineFps, finePeriod0)
             val anchorFine = anchorFineTransient(fullSlice, kickSlice, punchSlice, beaterSlice, fineFps, finePeriod)
@@ -909,6 +918,12 @@ object BpmAnalyzer {
 
     /** Above this it reads the next octave down. One octave keeps 174 out of 87. */
     private const val MAX_BPM = 180.0
+
+    /** Longest span the onset collector keeps: the grid never uses more than ten minutes. */
+    private const val MAX_ANALYSIS_SECONDS = 600.0
+
+    /** The array itself once it is exactly [n] long, so a pre-sized run copies nothing. */
+    private fun FloatArray.trimmed(n: Int): FloatArray = if (n == size) this else copyOf(n)
 
     private const val CANDIDATES = 8
     private const val COMB_WIDE_BINS = 32

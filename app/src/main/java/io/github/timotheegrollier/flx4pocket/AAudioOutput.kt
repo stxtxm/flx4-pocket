@@ -131,13 +131,15 @@ internal class AAudioOutput(
     }
 
     fun pollStats(playing: Boolean, out: IntArray): Boolean {
-        val h = handle
-        if (h == 0L) return false
-        AAudioNative.nativePollStats(h, playing, out)
+        synchronized(this) {
+            val h = handle
+            if (h == 0L) return false
+            AAudioNative.nativePollStats(h, playing, out)
+        }
         return true
     }
 
-    fun close() {
+    fun close() = synchronized(this) {
         val h = handle
         handle = 0L
         metrics = null

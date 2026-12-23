@@ -76,15 +76,27 @@ class PcmRing(
         }
         val first = maxOf(startFrame, baseFrame)
         if (first >= end) return
+        // One modulo per write, then bulk copies: the decoder fills whole tracks here, and
+        // the mixer must never wait long on this lock.
         var frame = baseFrame + availableFrames
+        var at = slot(frame)
         while (frame < first) {
-            val at = slot(frame++)
-            for (c in 0 until channels) data[at + c] = 0f
+            val run = minOf((first - frame).toInt(), capacityFrames - at / channels)
+            java.util.Arrays.fill(data, at, at + run * channels, 0f)
+            at += run * channels
+            if (at == data.size) at = 0
+            frame += run
         }
-        for (f in first until end) {
-            val at = slot(f)
-            val from = (f - startFrame).toInt() * channels
-            for (c in 0 until channels) data[at + c] = source[from + c]
+        var from = ((first - startFrame) * channels).toInt()
+        var remaining = (end - first).toInt()
+        at = slot(first)
+        while (remaining > 0) {
+            val run = minOf(remaining, capacityFrames - at / channels)
+            System.arraycopy(source, from, data, at, run * channels)
+            from += run * channels
+            at += run * channels
+            if (at == data.size) at = 0
+            remaining -= run
         }
         availableFrames = maxOf(availableFrames, (end - baseFrame).toInt())
     }
