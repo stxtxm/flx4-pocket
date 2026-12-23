@@ -72,6 +72,17 @@ class AudioEngine(context: Context) {
             field = split
             if (running) selectOutput(device)
         }
+
+    /**
+     * Swaps the two sides of the split layout: cue on the left, master on the right. Some
+     * units route the other way round; with this the cue still reaches the headphones.
+     */
+    @Volatile
+    var splitCueSwap: Boolean = false
+
+    /** True when the open output is a 2-channel one that carries the split layout. */
+    @Volatile
+    private var splitActive = false
     @Volatile
     var masterGain: Float = 0.8f
     @Volatile
@@ -153,6 +164,16 @@ class AudioEngine(context: Context) {
     var dropouts: Int = 0
         private set
 
+    /** Longest wait between two AAudio callbacks while playing, in ms: what a freeze leaves behind. */
+    @Volatile
+    var audioMaxGapMs: Int = 0
+        private set
+
+    /** Longest time spent rendering one AAudio callback, in µs: a stalled block shows here. */
+    @Volatile
+    var audioMaxRenderUs: Int = 0
+        private set
+
     /** The recording in progress, or null. */
     @Volatile
     var recorder: Recorder? = null
@@ -182,7 +203,7 @@ class AudioEngine(context: Context) {
     private var meterFall = 0.99f
     private var lastGainA = 0f
     private var lastGainB = 0f
-    private val aaudioStats = IntArray(4)
+    private val aaudioStats = IntArray(6)
     private var cachedDirectBuffer: ByteBuffer? = null
     private var floatView: FloatBuffer? = null
     private var shortView: ShortBuffer? = null
@@ -368,6 +389,7 @@ class AudioEngine(context: Context) {
             outputChannels = out.channelCount
             outputName = target?.productName?.toString()
             lowLatency = out.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+            splitActive = splitCue && out.channelCount == 2 && !isBuiltInSpeaker(out.routedDevice ?: target)
             applySampleRate(out.sampleRate)
             resetMixState(out.sampleRate)
             error = null
@@ -493,6 +515,9 @@ class AudioEngine(context: Context) {
         outputChannels = chosen.channels
         outputName = target?.productName?.toString()
         lowLatency = chosen.lowLatency
+        splitActive = splitCue && chosen.channels == 2 && !isBuiltInSpeaker(
+            target ?: outputs().firstOrNull { it.id == chosen.deviceId }
+        )
         applySampleRate(chosen.sampleRate)
         resetMixState(chosen.sampleRate)
         error = null
@@ -580,6 +605,8 @@ class AudioEngine(context: Context) {
         recStagingFrames = 0
         dropouts = 0
         latencyMs = 0
+        audioMaxGapMs = 0
+        audioMaxRenderUs = 0
     }
 
     private fun clearUsbPreferences(target: AudioDeviceInfo?) {
@@ -746,7 +773,7 @@ class AudioEngine(context: Context) {
             floatView = buffer.asFloatBuffer()
             shortView = buffer.asShortBuffer()
         }
-        val split = splitCue && channels == 2
+        val split = splitActive && channels == 2
         if (isFloat) floatView!!.position(0) else shortView!!.position(0)
 
         var done = 0
@@ -785,6 +812,15 @@ class AudioEngine(context: Context) {
                 val ms = aaudioStats[2]
                 if (ms > 0) latencyMs = ms
                 lowLatency = (sink.metrics?.lowLatency == true) || (latencyMs in 1..25)
+                val gap = aaudioStats[4]
+                if (gap > audioMaxGapMs) {
+                    audioMaxGapMs = gap
+                    Log.w(TAG, "AAudio callback gap $gap ms (worst so far), render ${aaudioStats[5]} µs")
+                }
+                if (aaudioStats[5] > audioMaxRenderUs) {
+                    audioMaxRenderUs = aaudioStats[5]
+                    Log.w(TAG, "AAudio render took ${audioMaxRenderUs} µs (worst so far)")
+                }
             }
         }
     }
@@ -924,8 +960,15 @@ class AudioEngine(context: Context) {
             val phonesL = ((cueL[i] + aL[i] * masterToCue) * (1f - mix) + aL[i] * mix) * phones
             val phonesR = ((cueR[i] + aR[i] * masterToCue) * (1f - mix) + aR[i] * mix) * phones
             if (split) {
-                mixOutput[o] = (left + right) * 0.5f + burst
-                mixOutput[o + 1] = MixerMath.softClip((phonesL + phonesR) * 0.5f)
+                val masterMono = (left + right) * 0.5f + burst
+                val cueMono = MixerMath.softClip((phonesL + phonesR) * 0.5f)
+                if (splitCueSwap) {
+                    mixOutput[o] = cueMono
+                    mixOutput[o + 1] = masterMono
+                } else {
+                    mixOutput[o] = masterMono
+                    mixOutput[o + 1] = cueMono
+                }
             } else {
                 mixOutput[o] = left + burst
                 mixOutput[o + 1] = right + burst
@@ -968,7 +1011,7 @@ class AudioEngine(context: Context) {
 
         while (running) {
             val began = System.nanoTime()
-            mixOneBlock(BLOCK, channels, splitCue && channels == 2)
+            mixOneBlock(BLOCK, channels, splitActive && channels == 2)
             hint?.report(System.nanoTime() - began)
             val samples = BLOCK * channels
             val written = try {
@@ -1110,6 +1153,10 @@ class AudioEngine(context: Context) {
 
         fun isUsbSink(info: AudioDeviceInfo?): Boolean = info != null && info.isSink &&
             (info.type == AudioDeviceInfo.TYPE_USB_DEVICE || info.type == AudioDeviceInfo.TYPE_USB_HEADSET)
+
+        /** The phone's own speaker: a split layout there would leak the cue into the room. */
+        fun isBuiltInSpeaker(info: AudioDeviceInfo?): Boolean = info != null &&
+            (info.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || info.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
 
         fun hasFourChannels(info: AudioDeviceInfo?): Boolean = info != null && (
             info.channelCounts.any { it >= 4 } ||

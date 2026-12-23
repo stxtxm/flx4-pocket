@@ -922,12 +922,12 @@ object BpmAnalyzer {
     /** Longest span the onset collector keeps: the grid never uses more than ten minutes. */
     private const val MAX_ANALYSIS_SECONDS = 600.0
 
-    /** The array itself once it is exactly [n] long, so a pre-sized run copies nothing. */
-    private fun FloatArray.trimmed(n: Int): FloatArray = if (n == size) this else copyOf(n)
-
     private const val CANDIDATES = 8
     private const val COMB_WIDE_BINS = 32
     private const val COMB_BINS = 64
     private const val KICK_HZ = 125.0
     private const val PUNCH_HZ = 360.0
 }
+
+/** The array itself once it is exactly [n] long, so a pre-sized analysis run copies nothing. */
+private fun FloatArray.trimmed(n: Int): FloatArray = if (n == size) this else copyOf(n)

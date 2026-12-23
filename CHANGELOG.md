@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.11.3
+
+### Fixed
+
+- **Cue heard on the speakers instead of the headphones:** the split layout is
+  no longer used on the phone's own speaker (after an output fallback it only
+  leaked the cue into the room), and a new AUDIO option, **Cue on the left
+  channel**, swaps the two sides for units that route the other way round.
+  Remember: with two channels the FLX4 only sends the cue to its headphones
+  with the rear switch on MONO; on STEREO both channels feed the master.
+- **Stale BPM labels:** the library and the decks no longer use beat grids from
+  older analysers (a 130 BPM track could still show 95), only the current one.
+  A track long-press menu offers **Tempo ×4/3 / ×3/4** (a misread that is not an
+  octave, 95 → 127) and **Re-analyser cette piste** (drops its cached grid and
+  waveform and decodes it again, at once when it is on a deck).
+- **Freeze diagnostics:** the AUDIO menu shows the worst wait between two
+  audio callbacks and the worst render time of a callback, recorded by the
+  native callback with two cheap clock reads. After a freeze these numbers say
+  whether the callback came late (system stall) or a block ran long (app work).
+
 ## 0.11.2
 
 ### Fixed

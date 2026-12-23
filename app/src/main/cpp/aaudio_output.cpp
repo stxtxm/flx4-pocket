@@ -172,6 +172,9 @@ struct StreamCtx {
 
     // Written by the real-time callback, read by the control thread polling stats.
     int32_t callbacks = 0;
+    int64_t lastCallbackNs = 0;
+    int32_t maxGapMs = 0;
+    int32_t maxRenderUs = 0;
     // Control thread only, in nativePollStats.
     int32_t lastCallbacks = 0;
     int32_t lastXRun = 0;
@@ -189,6 +192,19 @@ static aaudio_data_callback_result_t onData(
     auto* ctx = static_cast<StreamCtx*>(userData);
     if (!ctx || __atomic_load_n(&ctx->closing, __ATOMIC_ACQUIRE) != 0) {
         return AAUDIO_CALLBACK_RESULT_STOP;
+    }
+    // Cheap vDSO clock reads: they tell, later, how late this callback was and how
+    // long it ran, the numbers a freeze leaves behind. Only while a deck plays, so a
+    // backgrounded app is not counted as a stall.
+    const int64_t beganNs = monotonicNs();
+    const int64_t previous = ctx->lastCallbackNs;
+    ctx->lastCallbackNs = beganNs;
+    const bool playing = __atomic_load_n(&ctx->playing, __ATOMIC_RELAXED) != 0;
+    if (previous != 0 && playing) {
+        const int32_t gapMs = static_cast<int32_t>((beganNs - previous) / 1000000LL);
+        if (gapMs > __atomic_load_n(&ctx->maxGapMs, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&ctx->maxGapMs, gapMs, __ATOMIC_RELAXED);
+        }
     }
     JNIEnv* env = callbackEnv();
     if (!env) {
@@ -217,6 +233,10 @@ static aaudio_data_callback_result_t onData(
 
     // Nothing else here: every AAudio call below is done by nativePollStats on the
     // control thread. A lock or a binder call on this thread would be heard as a glitch.
+    const int32_t renderUs = static_cast<int32_t>((monotonicNs() - beganNs) / 1000LL);
+    if (renderUs > __atomic_load_n(&ctx->maxRenderUs, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&ctx->maxRenderUs, renderUs, __ATOMIC_RELAXED);
+    }
     __atomic_add_fetch(&ctx->callbacks, 1, __ATOMIC_RELAXED);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
@@ -473,13 +493,15 @@ Java_io_github_timotheegrollier_flx4pocket_AAudioNative_nativePollStats(
         }
     }
 
-    jint s[4] = {
+    jint s[6] = {
         __atomic_load_n(&ctx->curBufferFrames, __ATOMIC_RELAXED),
         __atomic_load_n(&ctx->dropouts, __ATOMIC_RELAXED),
         __atomic_load_n(&ctx->latencyMs, __ATOMIC_RELAXED),
-        ctx->burstFrames
+        ctx->burstFrames,
+        __atomic_load_n(&ctx->maxGapMs, __ATOMIC_RELAXED),
+        __atomic_load_n(&ctx->maxRenderUs, __ATOMIC_RELAXED)
     };
-    env->SetIntArrayRegion(statsOut, 0, 4, s);
+    env->SetIntArrayRegion(statsOut, 0, 6, s);
 }
 
 } // extern "C"

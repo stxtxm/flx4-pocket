@@ -253,6 +253,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
 
         engine = AudioEngine(this)
         engine.splitCue = preferences.getBoolean(PREF_SPLIT, false)
+        engine.splitCueSwap = preferences.getBoolean(PREF_SPLIT_SWAP, false)
         engine.bluetoothOffsetMs = preferences.getInt(PREF_BT_OFFSET_MS, 0).coerceIn(0, BT_OFFSET_MAX_MS)
         engine.channelCurve = preferences.getInt(PREF_CHANNEL_CURVE, 0).coerceIn(0, 2)
         engine.crossfaderCurve = preferences.getInt(PREF_CROSS_CURVE, 0).coerceIn(0, 2)
@@ -1535,6 +1536,15 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
             if (analysis.bpm * 2.0 <= 300.0) {
                 actions.add("Double the BPM (${bpmLabel(analysis.bpm * 2.0)})" to { setTrackBpm(track, analysis, 2.0) })
             }
+            // Not every misread is an octave: a 95 read for a 127 track is 3/4 of it.
+            if (analysis.bpm * 4.0 / 3.0 <= 300.0) {
+                actions.add("Tempo ×4/3 (${bpmLabel(analysis.bpm * 4.0 / 3.0)})" to { setTrackBpm(track, analysis, 4.0 / 3.0) })
+            }
+            if (analysis.bpm * 3.0 / 4.0 >= 40.0) {
+                actions.add("Tempo ×3/4 (${bpmLabel(analysis.bpm * 3.0 / 4.0)})" to { setTrackBpm(track, analysis, 3.0 / 4.0) })
+            }
+            // A bad read is not worth keeping: drop it and decode the track again.
+            actions.add("Re-analyser cette piste" to { reanalyze(track) })
             // Manual grid anchors: park the loaded deck on a real beat and move beat 1 here,
             // then park it on a later beat (4 or more on) and fit the tempo between the two.
             val onDeck = loadedTracks.indexOfFirst { it == track }
@@ -1582,6 +1592,28 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         }
         filterTracks()
         toast("BPM set to ${bpmLabel(result.bpm)}")
+    }
+
+    /**
+     * Drops the cached grid and waveform of [track] and analyses it again: at once when it sits
+     * on a deck, otherwise when it is next loaded.
+     */
+    private fun reanalyze(track: Track) {
+        cache.forget(track)
+        val onDeck = loadedTracks.indexOfFirst { it == track }
+        if (onDeck >= 0) {
+            val deck = engine.decks[onDeck]
+            val token = loadTokens.get(onDeck)
+            analysisWorker.execute {
+                TrackAnalyzer.analyze(
+                    this, track, cache, { loadTokens.get(onDeck) != token },
+                    onWaveform = { waveform -> ui.post { deck.waveform = waveform } },
+                    onGrid = { grid -> ui.post { deck.setGrid(grid.bpm, grid.anchorSec, grid.confidence, fromAnalysis = true) } }
+                )
+            }
+        }
+        filterTracks()
+        toast("Analyse refaite${if (onDeck >= 0) " sur le deck ${DECK_NAMES[onDeck]}" else " au prochain chargement"}")
     }
 
     private fun bpmLabel(bpm: Double): String = String.format(Locale.US, "%.1f", bpm)
@@ -2268,6 +2300,25 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
                 preferences.edit().putBoolean(PREF_SPLIT, checked).apply()
             }
         })
+        content.addView(CheckBox(this).apply {
+            text = "Cue on the left channel (master on the right): tick this only if the cue " +
+                "comes out of the speakers while the headphones stay silent."
+            isChecked = engine.splitCueSwap
+            setOnCheckedChangeListener { _, checked ->
+                engine.splitCueSwap = checked
+                preferences.edit().putBoolean(PREF_SPLIT_SWAP, checked).apply()
+            }
+        })
+        content.addView(TextView(this).apply {
+            // What a freeze leaves behind: a long wait between two audio callbacks, or a very
+            // long callback. Note these numbers after a freeze and report them.
+            text = "Audio: latency ${engine.latencyMs} ms · ${engine.dropouts} dropouts · " +
+                "worst callback gap ${engine.audioMaxGapMs} ms · worst render ${engine.audioMaxRenderUs / 1000} ms. " +
+                "After a freeze, the worst gap tells what happened."
+            setTextColor(getColor(R.color.text_dim))
+            textSize = 12f
+            setPadding(0, pad / 2, 0, 0)
+        })
 
         val devices = engine.outputs()
         val labels = devices.map { describe(it) } + "Phone default"
@@ -2365,6 +2416,7 @@ class MainActivity : Activity(), Flx4Listener, DeckPanel.Host, Choreographer.Fra
         const val PREF_PLAYLISTS = "playlists"
         const val PREF_WAVE_SHARE = "wave_share"
         const val PREF_SPLIT = "phones_over_2" // not "split_cue": up to 0.6.0 that box did nothing on the FLX4 and may be left ticked
+        const val PREF_SPLIT_SWAP = "phones_swap"
         const val PREF_ZOOM = "zoom"
         const val PREF_BT_OFFSET_MS = "bt_offset_ms"
         const val BT_OFFSET_MAX_MS = 600

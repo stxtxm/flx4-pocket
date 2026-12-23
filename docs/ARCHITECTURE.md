@@ -114,17 +114,21 @@ Double BPM.
 **Buffer.** USB AAudio streams start near two hardware bursts (~8–10 ms when
 bursts are 4–5 ms, floored around ~6 ms on tiny USB periods); Bluetooth and
 low-latency direct phone/wired streams start at 1 burst (~4 ms floor on
-low-latency speaker HALs, avoiding doubling large BT bursts), and callback #8
-immediately trims the stream buffer if Android pre-allocated larger headroom.
-When the Bluetooth HAL refuses a size, the app steps up one burst at a time and
-takes the smallest size it accepts. Both native and `AudioTrack` backends
-monitor underruns (`AAudioStream_getXRunCount` / `AudioTrack.getUnderrunCount`),
-growing by one burst/64-frame block after a glitch (up to a ~40 ms direct/USB or
-~69 ms / 3-burst BT ceiling) and shrinking back toward the active floor after
-10 s idle or 30 s of glitch-free playback. The floor is pinned at the size that
-needed growing after any underrun, so the buffer cannot drop back and glitch
-again every calm period, and one stall never inflates latency for the rest of
-the set.
+low-latency speaker HALs, avoiding doubling large BT bursts), and the first
+stats poll immediately trims the stream buffer if Android pre-allocated larger
+headroom. When the Bluetooth HAL refuses a size, the app steps up one burst at
+a time and takes the smallest size it accepts. Both native and `AudioTrack`
+backends monitor underruns (`AAudioStream_getXRunCount` /
+`AudioTrack.getUnderrunCount`), growing by one burst/64-frame block after a
+glitch (up to a ~40 ms direct/USB or ~69 ms / 3-burst BT ceiling) and shrinking
+back toward the active floor after 10 s idle or 30 s of glitch-free playback.
+The floor is pinned at the size that needed growing after any underrun, so the
+buffer cannot drop back and glitch again every calm period, and one stall never
+inflates latency for the rest of the set. In the native backend every AAudio
+query and the resizing run on `flx4-aaudio-stats`, never in the data callback;
+the callback records the worst wait between two callbacks and the worst render
+time (both cheap clock reads), shown in AUDIO: after a freeze, those numbers
+say whether the callback was late or the block itself ran long.
 
 **Controller input.** MIDI bytes are decoded on the MIDI port's own reader
 thread, raised to audio priority. Performance controls (knobs and faders except
@@ -180,7 +184,9 @@ from -24, -12, -6, -3 and 0 dBFS, the screen's segments 4, 8, 10, 11 and 12.
 
 **Headphones over 2 channels** (`splitCue`) wins over a four-channel output
 and reopens it: master mono on the left, headphones mono on the right, the
-layout the FLX4 takes with its rear switch on MONO.
+layout the FLX4 takes with its rear switch on MONO. **Cue on the left channel**
+swaps the two sides for units that route the other way round, and the split is
+never used on the phone's own speaker (the cue would only leak into the room).
 
 A fault in the mix loop stops the sound, not the app: the status line says so
 and AUDIO restarts the output.
@@ -203,7 +209,7 @@ Output layouts:
 | Layout | Channels | When |
 | --- | --- | --- |
 | Stereo | master L/R | default |
-| Headphones over 2 channels (`splitCue`) | master mono left, headphones mono right | user option (AUDIO), on any output, four-channel ones included |
+| Headphones over 2 channels (`splitCue`) | master mono left, headphones mono right (swappable) | user option (AUDIO), on any output but the phone's own speaker, four-channel ones included |
 | Four channels | master on 1-2, headphones on 3-4 | the selected device reports four or more channels and Headphones over 2 channels is off |
 
 `AudioEngine` registers an `AudioDeviceCallback`: a USB audio sink that appears

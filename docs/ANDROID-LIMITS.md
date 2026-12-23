@@ -69,7 +69,14 @@ What the app does:
   and headphones mono on the right instead, and reopens the output at once.
   The status line reads `split cue`. Use it with the FLX4's switch on MONO
   when its headphones stay silent, and with a splitter cable on a phone's own
-  jack.
+  jack. With two channels there is no other way to get the cue into the
+  headphones: on STEREO the FLX4 sends both channels to the master, so the cue
+  can only play on the speakers. A phone that delivers four channels gets the
+  real stereo split (master 1-2, phones 3-4) without this option.
+- **If the cue comes out of the speakers instead of the headphones**, tick
+  **Cue on the left channel** in AUDIO: some units route the other way round
+  (cue on the left, master on the right). The split layout is never used on the
+  phone's own speaker, where it would only leak the cue into the room.
 - **The app sees the rear Android MONO/STEREO switch.** The official DDJ-FLX4
   MIDI message list gives it as Note `0x6D` on channel 7 (velocity `0x7F` =
   MONO, `0x00` = STEREO). `Flx4Decoder` reports it to the app, which turns

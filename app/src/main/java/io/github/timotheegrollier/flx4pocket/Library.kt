@@ -187,12 +187,9 @@ class AnalysisCache(context: Context) {
     private val waveforms = File(context.cacheDir, "waveforms")
 
     fun get(track: Track): BpmAnalyzer.Result? {
-        // Grids from older analysers still label the library until the track is played again.
-        val parts = (preferences.getString(key(track) + GRID, null)
-            ?: preferences.getString(key(track) + LEGACY_GRID_5, null)
-            ?: preferences.getString(key(track) + LEGACY_GRID, null)
-            ?: preferences.getString(key(track), null))
-            ?.split('|') ?: return null
+        // Only the current analyser's grid: an old one may be badly off (a 130 BPM track
+        // read as 95) and would label the library and the deck until the track is played.
+        val parts = preferences.getString(key(track) + GRID, null)?.split('|') ?: return null
         if (parts.size != 4) return null
         val bpm = parts[0].toDoubleOrNull() ?: return null
         val anchor = parts[1].toDoubleOrNull() ?: return null
@@ -204,6 +201,12 @@ class AnalysisCache(context: Context) {
 
     /** False for a track never analysed, or only by the analyser of an older version. */
     fun analysed(track: Track): Boolean = preferences.contains(key(track) + GRID)
+
+    /** Drops what was analysed for [track]: the next load decodes it again. */
+    fun forget(track: Track) {
+        preferences.edit().remove(key(track) + GRID).apply()
+        waveformFile(track).delete()
+    }
 
     fun put(track: Track, result: BpmAnalyzer.Result) {
         preferences.edit()
@@ -264,8 +267,6 @@ class AnalysisCache(context: Context) {
 
     private companion object {
         const val GRID = "|grid6"
-        const val LEGACY_GRID_5 = "|grid5"
-        const val LEGACY_GRID = "|grid4"
         const val INFO = "|info"
         const val KEY = "|key"
     }
